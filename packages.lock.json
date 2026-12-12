@@ -10,11 +10,11 @@
       },
       "FSharp.Compiler.Service": {
         "type": "Direct",
-        "requested": "[43.12.400, 43.12.400]",
-        "resolved": "43.12.400",
-        "contentHash": "Ydo8HRHMewaGL6N1jFwFunI6aqyrv0Ndy1en3tT2jq3rGEDX53H2xqihD6mvbuIODB9TtLZi5hB2BZa2nVDnXg==",
+        "requested": "[43.14.102, 43.14.102]",
+        "resolved": "43.14.102",
+        "contentHash": "t+YzwW0Xc9pFC+LmKkvihRVrOPe2dbSlL3wuApZYkfYbvPe2wejYiUHEMs1Eozu9sUTnGbhh94VAMKUOvX78Mw==",
         "dependencies": {
-          "FSharp.Core": "[10.1.400]"
+          "FSharp.Core": "[11.0.102]"
         }
       },
       "FSharp.Core": {
