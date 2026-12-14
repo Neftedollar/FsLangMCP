@@ -80,6 +80,16 @@ let private csharpProbeCs =
           "    public virtual void Container(System.Collections.Generic.List<int> value) { }"
           "    public abstract void Container(System.Collections.Generic.List<string> value);"
           "}"
+          "public class Owner"
+          "{"
+          "    public virtual int Concrete => 1;"
+          "    public virtual int Shared => 1;"
+          "}"
+          "public abstract class Owner<T>"
+          "{"
+          "    public abstract int Shared { get; }"
+          "    public virtual T Result => default(T);"
+          "}"
           "" ]
 
 let private csharpProbeCsproj =
@@ -467,6 +477,33 @@ type NugetClassFieldTests(fx: FieldProbeFixture) =
                 Assert.True((rows.Count = 2), $"Expected 2 {name} rows: {rows}")
                 for KeyValue(signature, (_, isAbstract)) in rows do
                     Assert.True((isAbstract = not (signature.Contains $"{concreteParameter})")), $"Unexpected abstract={isAbstract}: {signature}; concrete parameter: {concreteParameter}")
+        }
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    member _.``NugetMembers preserves virtual property flags across generic owner collisions``(includeNonPublic: bool) : Task =
+        task {
+            Assert.True(fx.BuildExitCode = 0, fx.BuildLog)
+            let args = { metadataArgs fx.ConsumerFsproj includeNonPublic with typeName = "MetadataProbe.Owner" }
+            let! result = FcsBridge().NugetMembers(args)
+            Assert.Equal("ok", result["status"].GetValue<string>())
+
+            for name in [ "Concrete"; "Result" ] do
+                let row = entryNamed result name
+                Assert.Equal("property", row["kind"].GetValue<string>())
+                Assert.False(row["isAbstract"].GetValue<bool>(), $"Concrete virtual property {name} must not be abstract")
+
+            let shared = entries result |> List.filter (fun row -> row["name"].GetValue<string>() = "Shared")
+            Assert.Equal(2, shared.Length)
+            Assert.Equal<Set<bool>>(set [ false; true ], shared |> List.map (fun row -> row["isAbstract"].GetValue<bool>()) |> Set.ofList)
+
+            let assemblyPath = Path.Combine(fx.Root, "CSharpProbe", "bin", "Debug", "net10.0", "CSharpProbe.dll")
+            let resolve = tryCreateMemberResolver assemblyPath |> Option.defaultWith (fun () -> failwith "Expected fixture metadata")
+            Assert.Equal(Some { Accessibility = "public"; IsAbstract = false }, resolve "P:MetadataProbe.Owner.Shared" "MetadataProbe.Owner" "Shared")
+            Assert.Equal(Some { Accessibility = "public"; IsAbstract = true }, resolve "P:MetadataProbe.Owner`1.Shared" "MetadataProbe.Owner`1" "Shared")
+            Assert.Equal(Some { Accessibility = "public"; IsAbstract = false }, resolve "P:MetadataProbe.Owner`1.Result" "MetadataProbe.Owner`1" "Result")
+            Assert.Equal(None, resolve "" "MetadataProbe.Owner" "Shared")
         }
 
     [<Fact>]

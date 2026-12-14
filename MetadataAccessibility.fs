@@ -256,10 +256,12 @@ let internal tryCreateMemberResolver
                 let reader = peReader.GetMetadataReader()
                 let entries = Dictionary<string, HashSet<MemberMetadata>>(StringComparer.Ordinal)
                 let identities = Dictionary<string, MemberMetadata option>(StringComparer.Ordinal)
-                let owners = Dictionary<string, HashSet<TypeDefinitionHandle>>(StringComparer.Ordinal)
+                let owners = Dictionary<string, ResizeArray<string>>(StringComparer.Ordinal)
 
                 let add typeName memberName metadata =
-                    let key = $"%s{normalizeTypeName typeName}\u0000%s{memberName}"
+                    // Keep owner arity here: normalized names are only for discovery,
+                    // not for merging flags from unrelated generic/non-generic types.
+                    let key = $"{typeName}\u0000{memberName}"
 
                     match entries.TryGetValue key with
                     | true, values -> values.Add(metadata) |> ignore
@@ -274,8 +276,8 @@ let internal tryCreateMemberResolver
                     let normalized = normalizeTypeName typeName
 
                     match owners.TryGetValue normalized with
-                    | true, handles -> handles.Add typeHandle |> ignore
-                    | false, _ -> owners.Add(normalized, HashSet<TypeDefinitionHandle>([typeHandle]))
+                    | true, names -> names.Add typeName
+                    | false, _ -> owners.Add(normalized, ResizeArray<string>([typeName]))
 
                     for methodHandle in typeDefinition.GetMethods() do
                         let methodDefinition = reader.GetMethodDefinition(methodHandle)
@@ -294,15 +296,44 @@ let internal tryCreateMemberResolver
                             add typeName alias metadata
 
                 Some(fun xmlDocSignature typeName memberName ->
-                    let key = $"%s{normalizeTypeName typeName}\u0000%s{memberName}"
+                    let unanimousOwner owner =
+                        match entries.TryGetValue $"{owner}\u0000{memberName}" with
+                        | true, values when values.Count = 1 -> values |> Seq.exactlyOne |> Some
+                        | _ -> None // Overloads or accessors on this owner disagree, or the member is absent.
+
+                    let matchesDocumentedOwner owner =
+                        if
+                            String.IsNullOrEmpty xmlDocSignature
+                            || not (xmlDocSignature.StartsWith("M:", StringComparison.Ordinal)
+                                    || xmlDocSignature.StartsWith("P:", StringComparison.Ordinal)
+                                    || xmlDocSignature.StartsWith("E:", StringComparison.Ordinal))
+                        then
+                            false
+                        else
+                            let escapedMember = memberName.Replace('.', '#')
+                            let prefix = $"{xmlDocSignature[0]}:{owner}.{escapedMember}"
+                            if not (xmlDocSignature.StartsWith(prefix, StringComparison.Ordinal)) then
+                                false
+                            else
+                                let suffix = xmlDocSignature.Substring(prefix.Length)
+                                // XML member IDs, not rendered signatures: respect the
+                                // boundary so e.g. Property cannot match PropertyOther.
+                                suffix.Length = 0
+                                || suffix.StartsWith("(", StringComparison.Ordinal)
+                                || (xmlDocSignature[0] = 'M'
+                                    && (suffix.StartsWith("``", StringComparison.Ordinal)
+                                        || suffix.StartsWith("~", StringComparison.Ordinal)))
 
                     match identities.TryGetValue xmlDocSignature with
                     | true, Some metadata -> Some metadata
                     | _ -> // Missing, unsupported or colliding identity: retain the conservative fallback.
-                        match entries.TryGetValue key, owners.TryGetValue(normalizeTypeName typeName) with
-                        | (true, values), (true, handles) when values.Count = 1 && handles.Count = 1 ->
-                            values |> Seq.exactlyOne |> Some
-                        | _ -> None)
+                        match owners.TryGetValue(normalizeTypeName typeName) with
+                        | true, names ->
+                            match names |> Seq.filter matchesDocumentedOwner |> Seq.toArray with
+                            | [| owner |] -> unanimousOwner owner
+                            | [||] when names.Count = 1 -> unanimousOwner names[0]
+                            | _ -> None // Missing identity or multiple matching owners cannot select one safely.
+                        | false, _ -> None)
     with
     | :? BadImageFormatException
     | :? IOException
