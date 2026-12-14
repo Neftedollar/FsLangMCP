@@ -4099,6 +4099,20 @@ type internal FcsBridge
     let tryDeclarationRange (symbol: FSharpSymbol) =
         symbol.DeclarationLocation |> Option.map rangeToJson |> Option.defaultValue null
 
+    let tryNavigableDeclarationRange (sourcePath: string) (symbol: FSharpSymbol) =
+        symbol.DeclarationLocation
+        |> Option.filter (fun declaration ->
+            let fileName = declaration.FileName
+
+            // The checked file may be an unsaved buffer. Other files must be
+            // reachable as reported, not made absolute relative to the server.
+            fileName = sourcePath
+            || (not (String.IsNullOrWhiteSpace fileName)
+                && Path.IsPathFullyQualified fileName
+                && File.Exists fileName))
+        |> Option.map rangeToJson
+        |> Option.defaultValue null
+
     let tryReflectionStringProperty propertyName (value: obj) =
         try
             let property = value.GetType().GetProperty(propertyName)
@@ -13949,7 +13963,7 @@ type internal FcsBridge
                                           "fullName", jstrOrNull symbolUse.Symbol.FullName
                                           "kind", jstr (symbolKind symbolUse.Symbol)
                                           "typeString", jstr (if String.IsNullOrWhiteSpace(typeString) then symbolTypeString symbolUse.Symbol else typeString)
-                                          "definitionRange", tryDeclarationRange symbolUse.Symbol
+                                          "definitionRange", tryNavigableDeclarationRange path symbolUse.Symbol
                                           "documentation", documentation ]
                                     :> JsonNode
         }

@@ -138,6 +138,63 @@ class SymbolCoordinatesEndToEnd(unittest.TestCase):
         self.assertEqual("invalid_line", self.lookup(-1, "target")["status"])
         self.assertEqual("no_candidate", self.lookup(0, "target")["status"])
 
+    def test_wire_lookup_omits_unavailable_metadata_definition_but_preserves_identity(self):
+        line = "let a = List.map id [1; 2]"
+        self.source.write_text(f"module Coordinates\n{line}\n", encoding="utf-8")
+
+        result = self.lookup(1, "map")
+
+        self.assertEqual("ok", result["status"], result)
+        self.assertEqual("Microsoft.FSharp.Collections.List.map", result["fullName"])
+        self.assertEqual(line, result["lineText"])
+        self.assertEqual(1, result["candidate"]["line"])
+        self.assertEqual(line.index("map id"), result["candidate"]["startColumn"])
+        self.assertIsNone(result["definitionRange"], result)
+
+    def test_wire_lookup_preserves_local_definition_in_unsaved_buffers(self):
+        new_path = self.root / "NewBuffer.fs"
+        self.project.write_text(FSPROJ.replace(
+            '<Compile Include="Library.fs" />',
+            '<Compile Include="Library.fs" />\n    <Compile Include="NewBuffer.fs" />',
+        ), encoding="utf-8")
+        for path, module in ((self.source, "Coordinates"), (new_path, "NewBuffer")):
+            with self.subTest(path=path):
+                text = f"\n\nmodule {module}\nlet bufferOnly = 10\nlet useLocal = bufferOnly\n"
+                result = self.lookup(4, "bufferOnly", path=str(path), text=text)
+
+                self.assertEqual("ok", result["status"], result)
+                self.assertEqual(f"{module}.bufferOnly", result["fullName"])
+                self.assertEqual(4, result["candidate"]["line"])
+                definition = result["definitionRange"]
+                self.assertIsNotNone(definition, result)
+                self.assertEqual(canonical_path(path), canonical_path(definition.pop("file")))
+                self.assertEqual({"startLine": 4, "startColumn": 4,
+                                  "endLine": 4, "endColumn": 14}, definition)
+        self.assertFalse(new_path.exists())
+
+    def test_wire_lookup_preserves_definition_in_linked_file(self):
+        with tempfile.TemporaryDirectory(prefix="fslangmcp_linked_definition_") as scratch:
+            linked = Path(scratch) / "Shared.fs"
+            linked.write_text("module Shared\nlet linkedValue = 10\n", encoding="utf-8")
+            self.project.write_text(FSPROJ.replace(
+                '<Compile Include="Library.fs" />',
+                f'<Compile Include={quoteattr(str(linked))} Link="Shared.fs" />'
+                '<Compile Include="Library.fs" />',
+            ), encoding="utf-8")
+            self.source.write_text("module Coordinates\nlet useLinked = Shared.linkedValue\n",
+                                   encoding="utf-8")
+            self.restore(self.project)
+
+            result = self.lookup(1, "linkedValue")
+
+            self.assertEqual("ok", result["status"], result)
+            self.assertEqual("Shared.linkedValue", result["fullName"])
+            definition = result["definitionRange"]
+            self.assertIsNotNone(definition, result)
+            self.assertEqual(canonical_path(linked), canonical_path(definition.pop("file")))
+            self.assertEqual({"startLine": 2, "startColumn": 4,
+                              "endLine": 2, "endColumn": 15}, definition)
+
     def test_signature_help_resolves_overloads_with_explicit_and_selected_project(self):
         lines = ["module Coordinates", 'let concat = System.String.Concat("A","B")',
                  "let abs = System.Math.Abs(-2)"]
