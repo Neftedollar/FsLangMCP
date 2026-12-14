@@ -99,6 +99,24 @@ and project review. [Reproduction on 0.21.0](https://github.com/Neftedollar/FsLa
 - [ ] Run focused tests and direct stdio with explicit and selected project.
   Document any residual unsupported cases. Commit independently.
 
+### Task 1e: Avoid fictitious local definition paths
+
+**Files:** `FcsBridge.fs`, `scripts/tests/test_symbol_coordinates_e2e.py`,
+`tests/FsLangMcp.Tests/FcsBridgeTests.fs` if needed.
+**Interface:** nullable `fcs_symbol_at_word.definitionRange`; preserve the
+symbol identity and all other fields.
+[Reproduction](https://github.com/Neftedollar/FsLangMCP/issues/100#issuecomment-7717872462).
+
+- [ ] Reproduce the released bogus local prefix on a compiler-supplied foreign
+  path for `List.map`. Test the wire with an actual non-local declaration,
+  a local use and unsaved input, including a new file with no disk copy.
+- [ ] Do not invent a local path for metadata. Return the existing no-source
+  value when that declaration cannot be located locally. Preserve legitimate
+  local and linked declarations and coordinate bases; no unrelated changes
+  to the shared range serializer, file reads, or source retrieval.
+- [ ] Run focused coordinates, signature and symbol tests; verify a clean
+  Release build, and commit independently.
+
 ### Task 2: Cursor and linked-source evidence (#199)
 
 **Files:** `tests/FsLangMcp.Tests/FindCursorBoundaryTests.fs`,
