@@ -59,6 +59,11 @@ jobs:
           FSLANGMCP_SERVER_DLL: bin/Release/net10.0/FsLangMcp.dll
         run: python -m unittest -v scripts.tests.test_typed_arguments_e2e
 
+      - name: Test tool input schemas end to end
+        env:
+          FSLANGMCP_SERVER_DLL: bin/Release/net10.0/FsLangMcp.dll
+        run: python -m unittest -v scripts.tests.test_input_schema_e2e
+
       - name: Test external definition routing end to end
         env:
           FSLANGMCP_SERVER_DLL: bin/Release/net10.0/FsLangMcp.dll
