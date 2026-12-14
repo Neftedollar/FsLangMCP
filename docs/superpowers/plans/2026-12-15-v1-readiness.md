@@ -66,10 +66,44 @@ and project review. [Reproduction on 0.21.0](https://github.com/Neftedollar/FsLa
 - [ ] Run the focused ProjectFiles tests red/green. Recheck all three tools
   over stdio on ordinary vs nested restored copies. Commit independently.
 
+### Task 1c: Correct CLR overload flags (#232)
+
+**Files:** `MetadataAccessibility.fs`, `FcsBridge.fs`,
+`tests/FsLangMcp.Tests/NugetClassFieldTests.fs`.
+**Interface:** keep `fcs_nuget_members` row shapes and boolean `isAbstract`.
+[0.21.0 evidence](https://github.com/Neftedollar/FsLangMCP/issues/100#issuecomment-7716940399).
+
+- [ ] Extend the C# fixture with overloaded abstract + concrete virtual methods
+  and same-name concrete virtual methods of different visibility. Reproduce
+  wrong flags through the handler, asserting by signature, not array order.
+- [ ] Resolve overloaded metadata only on unambiguous identity, retaining
+  unanimous and unresolved fallback behavior. No target assembly execution,
+  no new dependencies, no arity-only guesses. Guard unrelated accessors,
+  type-owner collisions and unsupported signatures. Keep retrieval bounded.
+- [ ] Run focused NuGet and metadata tests. Repeat the independent compiled
+  fixture with both visibility modes against the fixed server, commit separately.
+
+### Task 1d: Restore FCS call-site signature help
+
+**Files:** `FcsBridge.fs`, `tests/FsLangMcp.Tests/FcsBridgeTests.fs`,
+`scripts/tests/test_symbol_coordinates_e2e.py` as needed.
+**Interface:** `fcs_signature_help` at the documented zero-based call site.
+
+- [ ] Verify 0.21.0 incorrectly returns `no_overloads` for at/after the opening
+  parenthesis of `System.String.Concat("A","B")` and `System.Math.Abs(-2)`.
+  Add real assertions on method name, parameter types and distinct overloads.
+- [ ] Use compiler-derived callee names and end position with the checked file's
+  matching parse context, respecting unsaved text. Keep the JSON success shape,
+  retain meaningful empty cases and reject invalid coordinates without exceptions.
+  Test a negative and a nested/multiline call; no textual pseudo-parser.
+- [ ] Run focused tests and direct stdio with explicit and selected project.
+  Document any residual unsupported cases. Commit independently.
+
 ### Task 2: Cursor and linked-source evidence (#199)
 
 **Files:** `tests/FsLangMcp.Tests/FindCursorBoundaryTests.fs`,
-`tests/FsLangMcp.Tests/FindTests.fs`; isolate the FCS-only server fixture in
+`tests/FsLangMcp.Tests/FindTests.fs`, `tests/FsLangMcp.Tests/ScriptCheckTests.fs`;
+isolate the FCS-only server fixture in
 `scripts/tests/test_set_project_cache_e2e.py` and reuse #360's additional
 tests from its own revision.
 **Interface:** real `FindWithinDeadline` results, serialized phase and coverage
@@ -85,6 +119,9 @@ evidence, unchanged recovery and restart flags.
   absent executable inside its temporary fixture. A zero-hit lookup otherwise
   starts a live FSAC, legitimately preventing a no-restart workspace switch.
   Check with and without FSAC present; do not disable the live runtime smoke.
+- [ ] Resolve Debug FS3511 at ScriptCheckTests.fs:144 (10.0.100, 10.0.201).
+  Move the constrained generic expression outside the task if necessary;
+  preserve the assertions. No warning suppression. Test Debug and Release.
 - [ ] Fix only demonstrated defects. Repeat the filtered run and the two #360
   stdio cases. Commit isolated changes; keep inconclusive evidence explicit.
 
@@ -106,7 +143,7 @@ JSON containing five elapsed samples, median, maximum, correctness and cache evi
 
 ### Task 4: Documentation, local candidate and release report
 
-**Files:** `Program.fs` (routing description only), `docs/roadmap.md`, `docs/release-evidence.md`, `README.md`,
+**Files:** `Program.fs` (routing description only), `docs/roadmap.md`, `docs/release-evidence.md`, `README.md`, `CHANGELOG.md`,
 `CONTRIBUTING.md`, `AGENT_INTEGRATION.md`, `docs/{architecture,getting-started,tools-reference,tools-detailed}.md`.
 **Interface:** one row per tool and release gate; distinguish missing and failed checks.
 
@@ -114,7 +151,8 @@ JSON containing five elapsed samples, median, maximum, correctness and cache evi
   compare names to stdio, classify open issues and avoid stale #332 assumptions.
   Explain FCS vs build, F# vs CLR, project reachability and cursor restart rules.
   Align the line-only private modifier preview in tool help and docs; document
-  ignored compatibility arguments and the workspace-ancestor filtering fix.
+  ignored compatibility arguments, the workspace-ancestor filtering fix and
+  overload metadata correction. Add unreleased notes, not a publication date.
 - [ ] Run `dotnet run --project docs/FsLangMcp.Docs.fsproj --no-restore -c Release -- check --strict`;
   require zero errors. Commit docs separately.
 - [ ] From a single clean revision run locked restore, Release build/test/pack
