@@ -324,7 +324,7 @@ type FcsTestsForSymbolArgs =
       exact: bool option
       /// File context: derives the sweep target (nearest .fsproj) when projectPath is absent.
       path: string option
-      /// Unsaved buffer content for `path`; when omitted, the file is read from disk.
+      /// Ignored for compatibility; the test sweep uses project sources on disk.
       text: string option
       /// .fsproj / .sln / .slnx / directory to sweep. Falls back to active set_project.
       projectPath: string option
@@ -490,13 +490,13 @@ type FcsSignatureStatusArgs =
 type FcsSuggestOpenArgs =
     { /// Bare unresolved symbol name from an FS0039-style diagnostic (e.g. "File", "List", "Encoding").
       symbolName: string
-      /// .fsproj for project context. Falls back to active set_project when omitted.
+      /// .fsproj to search; required unless set_project has already selected a project.
       projectPath: string option
-      /// File context used to derive project options when projectPath is absent.
+      /// Ignored for compatibility; a source file does not select the project.
       path: string option
-      /// Unsaved buffer content for path; when omitted, the file is read from disk.
+      /// Ignored for compatibility; this tool does not use unsaved buffer content.
       text: string option
-      /// Raw FCS OtherOptions list; overrides projectPath-derived options when provided.
+      /// Ignored for compatibility; compiler options come from the selected project.
       projectOptions: string list option
       /// When true (default), also search referenced assemblies (BCL + NuGet). Set false to search project-local only.
       includeReferences: bool option
@@ -758,9 +758,9 @@ type FcsMakeInternalVisibleArgs =
     { /// File containing the declaration. Must exist on disk; pass `text` for
       /// unsaved buffers.
       path: string
-      /// 0-based line (LSP convention).
+      /// 0-based line containing the declaration. The tool scans this line for the private modifier.
       line: int
-      /// 0-based column.
+      /// Required 0-based column for compatibility; ignored when locating the modifier.
       character: int
       /// Unsaved buffer content; when omitted, the file is read from disk.
       text: string option

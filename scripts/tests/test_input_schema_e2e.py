@@ -32,7 +32,7 @@ class InputSchemaEndToEnd(unittest.TestCase):
         # Start outside the repository and outside the assembly's directory.
         directory = tempfile.TemporaryDirectory(prefix="fslangmcp_input_schema_")
         cls.addClassCleanup(directory.cleanup)
-        client = StdioClient(locate_server_dll(), Path(directory.name))
+        client = cls.client = StdioClient(locate_server_dll(), Path(directory.name))
         cls.addClassCleanup(client.close)
         initialized = client.request("initialize", {
             "protocolVersion": "2024-11-05", "capabilities": {},
@@ -46,11 +46,22 @@ class InputSchemaEndToEnd(unittest.TestCase):
             raise AssertionError("tools/list unexpectedly paginated")
         cls.tools = listed["tools"]
         cls.schemas = {tool["name"]: tool["inputSchema"] for tool in cls.tools}
+        cls.baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
 
     def test_tools_keep_the_released_names_and_input_shapes(self):
         self.assertEqual(len(self.tools), len(self.schemas), "duplicate tool names")
-        baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
-        self.assertEqual(baseline, without_property_descriptions(self.schemas))
+        self.assertEqual(self.baseline, without_property_descriptions(self.schemas))
+
+    def test_every_tool_rejects_a_released_schema_binding_error(self):
+        for tool, schema in self.baseline.items():
+            with self.subTest(tool=tool):
+                # Leave required fields out, or give an optional field a JSON object
+                # where the released schema accepts only a scalar or an array.
+                arguments = {} if schema.get("required") else {next(iter(schema["properties"])): {}}
+                response = self.client.request("tools/call", {"name": tool, "arguments": arguments})
+                result = response["result"]
+                self.assertIs(result.get("isError"), True)
+                self.assertTrue(result["content"][0]["text"].startswith("Invalid tool arguments"), result)
 
     def description(self, tool, field):
         return self.schemas[tool]["properties"][field].get("description", "")
@@ -101,3 +112,21 @@ class InputSchemaEndToEnd(unittest.TestCase):
         word_lookup = self.description("fcs_symbol_at_word", "occurrence")
         self.assertIn("exactly one candidate", word_lookup)
         self.assertNotIn("first match", word_lookup)
+
+    def test_suggest_open_help_requires_project_context_and_identifies_ignored_fields(self):
+        tool = "fcs_suggest_open"
+        with self.subTest(field="projectPath"):
+            project = self.description(tool, "projectPath")
+            self.assertIn("required", project)
+            self.assertIn("set_project", project)
+        for field in ("path", "text", "projectOptions"):
+            with self.subTest(field=field):
+                self.assertIn("ignored", self.description(tool, field).lower())
+
+    def test_tests_for_symbol_help_marks_unsaved_source_ignored(self):
+        self.assertIn("ignored", self.description("fcs_tests_for_symbol", "text").lower())
+
+    def test_make_internal_visible_help_marks_the_required_column_ignored(self):
+        description = self.description("fcs_make_internal_visible", "character").lower()
+        self.assertIn("required", description)
+        self.assertIn("ignored", description)
