@@ -143,6 +143,27 @@ evidence, unchanged recovery and restart flags.
 - [ ] Fix only demonstrated defects. Repeat the filtered run and the two #360
   stdio cases. Commit isolated changes; keep inconclusive evidence explicit.
 
+### Task 2b: Correct live analyzer detection and reporting
+
+**Files:** `AnalyzerDiagnostics.fs`, analyzer orchestration in `FcsBridge.fs`,
+`tests/FsLangMcp.Tests/AnalyzerDiagnosticsTests.fs`, optional focused stdio test.
+**Interface:** existing `fcs_analyzer_diagnostics` arguments and statuses. Only
+the explicitly configured CLI on PATH and its configured analyzers. No global
+installs, manifest execution, shell commands from project data, or new modes.
+
+- [ ] Test detection with the pinned CLI 0.37.2 behavior (`--version` fails,
+  `--help` succeeds), disabled and unavailable runner, valid empty and nonempty
+  SARIF, malformed/unsuccessful report, missing report, and a solution with
+  both results and an incomplete run. Reproduce the prior false negative first.
+- [ ] Preserve explicit opt-out, existing process lifetime limits and cleanup.
+  Accept a valid successful error-level report even when the CLI uses its
+  findings exit code (-2, 254 on Unix). Do not label incomplete evidence
+  `ok` or silently drop failures. Maintain filtering and accurate counts.
+- [ ] Verify against real pinned CLI, a restored fixture with two IONIDE-006
+  findings and a clean control; no assumption that PATH means plugins are
+  configured. Keep trust and configuration requirements explicit. Run
+  focused tests and commit separately.
+
 ### Task 3: Repeatable performance and binding evidence
 
 **Files:** new `scripts/release_baselines.py`, `scripts/tests/test_release_baselines.py`,
