@@ -15189,13 +15189,19 @@ type internal FcsBridge
             let metadataResolvers =
                 System.Collections.Generic.Dictionary<
                     string,
-                    (string -> string -> MemberMetadata option) option
+                    (string -> string -> string -> MemberMetadata option) option
                  >(
                     if OperatingSystem.IsWindows() then
                         StringComparer.OrdinalIgnoreCase
                     else
                         StringComparer.Ordinal
                 )
+
+            let memberXmlDocSignature (m: FSharpMemberOrFunctionOrValue) =
+                try
+                    m.XmlDocSig |> Option.ofObj |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                with _ ->
+                    None
 
             let exactMemberMetadata (m: FSharpMemberOrFunctionOrValue) =
                 try
@@ -15241,6 +15247,8 @@ type internal FcsBridge
                             |> List.filter (String.IsNullOrWhiteSpace >> not)
                             |> List.distinct
 
+                        let xmlDocSignature = memberXmlDocSignature m |> Option.defaultValue ""
+
                         candidateAssemblyPaths assemblyPath
                         |> Array.tryPick (fun candidatePath ->
                             let resolver =
@@ -15255,7 +15263,7 @@ type internal FcsBridge
                             |> Option.bind (fun resolve ->
                                 declaringTypeNames
                                 |> List.tryPick (fun typeName ->
-                                    memberNames |> List.tryPick (resolve typeName))))
+                                    memberNames |> List.tryPick (resolve xmlDocSignature typeName))))
                 with _ ->
                     None
 
@@ -15309,7 +15317,7 @@ type internal FcsBridge
                                     false
 
                             if passesMemberAccessibility m && not isAccessor then
-                                yield referencedMemberToJson (exactMemberMetadata m) m
+                                yield Some m, referencedMemberToJson (exactMemberMetadata m) m
 
                         // Record / struct / class fields. Public fields and consts on a
                         // reference-type CLASS (C# class fields, F# `val`) are exposed ONLY
@@ -15331,7 +15339,7 @@ type internal FcsBridge
 
                                 for f in entity.FSharpFields do
                                     if passesFieldAccessibility f && not (isBackingField f) then
-                                        yield referencedFieldToJson f
+                                        yield None, referencedFieldToJson f
                         with _ ->
                             ()
 
@@ -15340,26 +15348,62 @@ type internal FcsBridge
                             if entity.IsFSharpUnion then
                                 for uc in entity.UnionCases do
                                     if passesUnionCaseAccessibility uc then
-                                        yield referencedUnionCaseToJson uc
+                                        yield None, referencedUnionCaseToJson uc
                         with _ ->
                             ()
                 }
                 |> Seq.toArray
 
-            // FCS can surface the same logical member twice (e.g. a property and its
-            // compiler-generated accessor) that render to an identical row — collapse those.
-            let dedupedMembers =
-                allMembers
-                |> Array.distinctBy (fun (node: JsonNode) ->
-                    let field (name: string) =
-                        try
-                            match node[name] with
-                            | null -> ""
-                            | v -> v.GetValue<string>()
-                        with _ ->
-                            ""
+            let displayKey (node: JsonNode) =
+                let field (name: string) =
+                    match node[name] |> Option.ofObj with
+                    | Some value -> value.GetValue<string>()
+                    | None -> ""
 
-                    field "name", field "kind", field "signature")
+                field "name", field "kind", field "signature"
+
+            // Rendered types may omit generic arguments. Prefer compiler identity
+            // so distinct overloads survive while duplicate reference paths collapse.
+            let distinctRows =
+                allMembers
+                |> Array.distinctBy (fun (memberSymbol, node) ->
+                    let identity =
+                        memberSymbol
+                        |> Option.bind (fun m ->
+                            memberXmlDocSignature m
+                            |> Option.map (fun id -> m.Assembly.SimpleName, id))
+                    let genericArity =
+                        match node["genericParameters"] with
+                        | :? JsonArray as parameters -> parameters.Count
+                        | _ -> 0 // Fields, union cases and non-generic members have no parameters.
+
+                    // XML IDs erase some CLR distinctions (e.g. return-only
+                    // overloads), so do not discard the existing row key either.
+                    identity, displayKey node, genericArity)
+
+            let displayCounts =
+                distinctRows
+                |> Array.countBy (fun (_, node) -> displayKey node)
+                |> Map.ofArray
+
+            let dedupedMembers =
+                distinctRows
+                |> Array.map (fun (memberSymbol, node) ->
+                    match memberSymbol with
+                    | Some m when displayCounts[displayKey node] > 1 ->
+                        // Keep existing signatures unchanged except for collisions
+                        // where BasicQualifiedName erases generic instance arguments.
+                        let preciseTypeName (typ: FSharpType) =
+                            match typ.BasicQualifiedName with
+                            | Some name when name.Contains('`') && typ.GenericArguments.Count > 0 ->
+                                typ.Format(FSharpDisplayContext.Empty)
+                            | Some name -> name // Preserve the ordinary BasicQualifiedName formatting.
+                            | None -> typ.Format(FSharpDisplayContext.Empty)
+
+                        node["signature"] <- jstr (memberSignatureWith preciseTypeName m)
+                    | _ -> () // Fields/cases and non-colliding member rows retain their existing shape.
+
+                    node)
 
             let pageEntries =
                 dedupedMembers

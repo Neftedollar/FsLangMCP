@@ -21,11 +21,16 @@ module FsLangMcp.Tests.NugetClassFieldTests
 open System
 open System.IO
 open System.Diagnostics
+open System.Reflection
+open System.Reflection.Metadata
+open System.Reflection.Metadata.Ecma335
+open System.Reflection.PortableExecutable
 open System.Text.Json.Nodes
 open System.Threading.Tasks
 open Xunit
 open FsLangMcp.Types
 open FsLangMcp.FcsBridge
+open FsLangMcp.MetadataAccessibility
 
 // ── Fixture sources ────────────────────────────────────────────────────────────
 
@@ -62,6 +67,18 @@ let private csharpProbeCs =
           "    protected internal virtual void ProtectedInternal() { }"
           "    private protected void PrivateProtected() { }"
           "    public T Echo<T>(T value) where T : class, new() => value;"
+          "    public virtual int Mixed(int value) => value;"
+          "    public abstract string Mixed(string value);"
+          "    protected virtual int Access(int value) => value;"
+          "    protected internal virtual string Access(string value) => value;"
+          "    public virtual int Generic<T>(int value) => value;"
+          "    public abstract int Generic<T, U>(int value);"
+          "    public virtual void Shape(int[] value) { }"
+          "    public abstract void Shape(int[,] value);"
+          "    public virtual void Reference(ref int value) { }"
+          "    public abstract void Reference(ref string value);"
+          "    public virtual void Container(System.Collections.Generic.List<int> value) { }"
+          "    public abstract void Container(System.Collections.Generic.List<string> value);"
           "}"
           "" ]
 
@@ -237,6 +254,50 @@ let private candidateRows (result: JsonNode) =
 
 let private candidateIds (result: JsonNode) = candidateRows result |> List.map fst
 
+// Handwritten CLI signatures let us exercise legal metadata distinctions that
+// C# source cannot express (return-only overloads and optional modifiers).
+let private writeMetadataOverloads path =
+    let metadata = MetadataBuilder()
+    let text value = metadata.GetOrAddString value
+    metadata.AddModule(0, text "MetadataOnly", metadata.GetOrAddGuid(Guid.NewGuid()), GuidHandle(), GuidHandle()) |> ignore
+    metadata.AddAssembly(text "MetadataOnly", Version(1, 0), StringHandle(), BlobHandle(), enum 0, AssemblyHashAlgorithm.None) |> ignore
+    metadata.AddTypeReference(EntityHandle(), text "System.Runtime.CompilerServices", text "IsConst") |> ignore
+    let concrete = MethodAttributes.Public ||| MethodAttributes.Virtual
+    let abstractMethod = concrete ||| MethodAttributes.Abstract
+    let methodRow name attributes signature =
+        metadata.AddMethodDefinition(attributes, MethodImplAttributes.Runtime, text name,
+            metadata.GetOrAddBlob(signature: byte array), 0, MetadataTokens.ParameterHandle 1) |> ignore
+    let typeRow name firstMethod =
+        metadata.AddTypeDefinition(TypeAttributes.Public ||| TypeAttributes.Abstract,
+            text "MetadataOnly", text name, EntityHandle(), MetadataTokens.FieldDefinitionHandle 1,
+            MetadataTokens.MethodDefinitionHandle firstMethod) |> ignore
+
+    typeRow "Api" 1
+    methodRow "ReturnOnly" concrete [| 0x20uy; 1uy; 0x08uy; 0x08uy |]
+    methodRow "ReturnOnly" abstractMethod [| 0x20uy; 1uy; 0x0euy; 0x08uy |]
+    methodRow "Modified" concrete [| 0x20uy; 1uy; 0x01uy; 0x08uy |]
+    // modopt(TypeRef row 1), Int32 — XML IDs erase this distinction.
+    methodRow "Modified" abstractMethod [| 0x20uy; 1uy; 0x01uy; 0x20uy; 5uy; 0x08uy |]
+    methodRow "Unsupported" concrete [| 0x20uy; 1uy; 0x01uy; 0x20uy; 5uy; 0x08uy |]
+    methodRow "Unsupported" abstractMethod [| 0x20uy; 1uy; 0x01uy; 0x0euy |]
+    methodRow "Uniform" concrete [| 0x20uy; 1uy; 0x01uy; 0x08uy |]
+    methodRow "Uniform" concrete [| 0x20uy; 1uy; 0x01uy; 0x0euy |]
+    methodRow "get_Alias" concrete [| 0x20uy; 1uy; 0x01uy; 0x08uy |]
+    methodRow "Alias" abstractMethod [| 0x20uy; 1uy; 0x01uy; 0x0euy |]
+    typeRow "Owner" 11
+    methodRow "Mixed" concrete [| 0x20uy; 1uy; 0x01uy; 0x08uy |]
+    typeRow "Owner`1" 12
+    methodRow "Mixed" abstractMethod [| 0x20uy; 1uy; 0x01uy; 0x08uy |]
+    typeRow "UniformOwner" 13
+    methodRow "Mixed" concrete [| 0x20uy; 1uy; 0x01uy; 0x08uy |]
+    typeRow "UniformOwner`1" 14
+    methodRow "Mixed" concrete [| 0x20uy; 1uy; 0x01uy; 0x08uy |]
+
+    let pe = ManagedPEBuilder(PEHeaderBuilder(), MetadataRootBuilder(metadata), BlobBuilder())
+    let blob = BlobBuilder()
+    pe.Serialize blob |> ignore
+    File.WriteAllBytes(path, blob.ToArray())
+
 // ─────────────────────────────────────────────────────────────────────────────────
 
 type NugetClassFieldTests(fx: FieldProbeFixture) =
@@ -363,6 +424,71 @@ type NugetClassFieldTests(fx: FieldProbeFixture) =
             Assert.Equal<string array>([| "class"; "new()" |], constraints)
 
         }
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    member _.``NugetMembers resolves mixed CLR overload flags by signature``(includeNonPublic: bool) : Task =
+        task {
+            Assert.True(fx.BuildExitCode = 0, fx.BuildLog)
+            let! result = FcsBridge().NugetMembers(metadataArgs fx.ConsumerFsproj includeNonPublic)
+            Assert.Equal("ok", result["status"].GetValue<string>())
+
+            let flags name =
+                entries result
+                |> List.filter (fun row -> row["name"].GetValue<string>() = name)
+                |> List.map (fun row ->
+                    row["signature"].GetValue<string>(),
+                    (row["accessibility"].GetValue<string>(), row["isAbstract"].GetValue<bool>()))
+                |> Map.ofList
+
+            Assert.Equal<Map<string, string * bool>>(
+                Map.ofList [
+                    "Mixed(value: Microsoft.FSharp.Core.int) -> Microsoft.FSharp.Core.int", ("public", false)
+                    "Mixed(value: Microsoft.FSharp.Core.string) -> Microsoft.FSharp.Core.string", ("public", true) ],
+                flags "Mixed")
+            Assert.Equal<Map<string, string * bool>>(
+                Map.ofList [
+                    "Access(value: Microsoft.FSharp.Core.int) -> Microsoft.FSharp.Core.int", ("protected", false)
+                    "Access(value: Microsoft.FSharp.Core.string) -> Microsoft.FSharp.Core.string", ("protected internal", false) ],
+                flags "Access")
+
+            let genericRows = entries result |> List.filter (fun row -> row["name"].GetValue<string>() = "Generic")
+            Assert.Equal(2, genericRows.Length)
+            for row in genericRows do
+                let arity = row["genericParameters"].AsArray().Count
+                Assert.Equal((arity = 2), row["isAbstract"].GetValue<bool>())
+
+            for name, concreteParameter in
+                [ "Shape", "Microsoft.FSharp.Core.int Microsoft.FSharp.Core.array"
+                  "Reference", "byref<Microsoft.FSharp.Core.int>"
+                  "Container", "List<Microsoft.FSharp.Core.int>" ] do
+                let rows = flags name
+                Assert.True((rows.Count = 2), $"Expected 2 {name} rows: {rows}")
+                for KeyValue(signature, (_, isAbstract)) in rows do
+                    Assert.True((isAbstract = not (signature.Contains $"{concreteParameter})")), $"Unexpected abstract={isAbstract}: {signature}; concrete parameter: {concreteParameter}")
+        }
+
+    [<Fact>]
+    member _.``Metadata resolver rejects erased CLR distinctions and preserves conservative fallback``() =
+        let path = Path.Combine(fx.Root, "MetadataOnly.dll")
+        writeMetadataOverloads path
+        let resolve = tryCreateMemberResolver path |> Option.defaultWith (fun () -> failwith "Expected readable metadata")
+        let lookup signature name = resolve signature "MetadataOnly.Api" name
+
+        Assert.Equal(None, lookup "M:MetadataOnly.Api.ReturnOnly(System.Int32)" "ReturnOnly")
+        Assert.Equal(None, lookup "M:MetadataOnly.Api.Modified(System.Int32)" "Modified")
+        Assert.Equal(None, lookup "M:MetadataOnly.Api.Unsupported(System.Int32)" "Unsupported")
+        Assert.Equal(Some { Accessibility = "public"; IsAbstract = true }, lookup "M:MetadataOnly.Api.Unsupported(System.String)" "Unsupported")
+        Assert.Equal(None, lookup "" "Unsupported")
+        Assert.Equal(Some { Accessibility = "public"; IsAbstract = false }, lookup "" "Uniform")
+        Assert.Equal(Some { Accessibility = "public"; IsAbstract = false }, lookup "M:MetadataOnly.Api.get_Alias(System.Int32)" "get_Alias")
+        Assert.Equal(Some { Accessibility = "public"; IsAbstract = true }, lookup "M:MetadataOnly.Api.Alias(System.String)" "Alias")
+        Assert.Equal(None, lookup "" "Alias")
+        Assert.Equal(None, resolve "" "MetadataOnly.Owner" "Mixed")
+        Assert.Equal(None, resolve "" "MetadataOnly.UniformOwner" "Mixed")
+        Assert.Equal(Some { Accessibility = "public"; IsAbstract = false }, resolve "M:MetadataOnly.Owner.Mixed(System.Int32)" "MetadataOnly.Owner" "Mixed")
+        Assert.Equal(Some { Accessibility = "public"; IsAbstract = true }, resolve "M:MetadataOnly.Owner`1.Mixed(System.Int32)" "MetadataOnly.Owner`1" "Mixed")
 
     // ─── Issue #191: miss payload through the real tool path ────────────────────
     //
