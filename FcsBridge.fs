@@ -16300,27 +16300,22 @@ type internal FcsBridge
     member private _.BuildSignatureHelpResult
         (
             path: string,
-            source: string,
+            source: ISourceText,
             optionsSource: string,
             args: FcsSignatureHelpArgs,
+            callSite: Position,
+            parseResults: FSharpParseFileResults,
             checkedResults: FSharpCheckFileResults option
         ) : JsonNode =
         match checkedResults with
         | None -> jobj [ "status", jstr "aborted"; "message", jstr "Type checking was aborted." ] :> JsonNode
         | Some checkResults ->
-            // FCS uses 1-based lines; assume input is 0-based (LSP convention)
-            let fcsLine = args.line + 1
-            let fcsCol = args.character
-
-            let lines = source.Split('\n')
-
-            let lineText =
-                if fcsLine - 1 < lines.Length then
-                    lines[fcsLine - 1].TrimEnd('\r')
-                else
-                    ""
-
-            let methodsOpt = checkResults.GetMethodsAsSymbols(fcsLine, fcsCol, lineText, [])
+            let methodsOpt =
+                parseResults.FindParameterLocations(callSite)
+                |> Option.bind (fun parameters ->
+                    let calleeEnd = parameters.LongIdEndLocation
+                    let calleeLine = source.GetLineString(calleeEnd.Line - 1)
+                    checkResults.GetMethodsAsSymbols(calleeEnd.Line, calleeEnd.Column, calleeLine, parameters.LongId))
 
             let overloads =
                 match methodsOpt with
@@ -16395,11 +16390,56 @@ type internal FcsBridge
             match validateSourcePath "fcs_signature_help" args.text args.path with
             | Some err -> return err
             | None ->
+                let path = normalizePath args.path
+                let text = args.text |> Option.defaultWith (fun () -> File.ReadAllText(path))
+                let source = SourceText.ofString text
 
-            let! path, source, optionsSource, _, _, checkedResults =
-                this.PrepareCheckContext(args.path, args.text, args.projectPath, args.projectOptions)
+                let invalidPosition message =
+                    jobj
+                        [ "status", jstr "invalid_args"
+                          "message", jstr message
+                          "file", jstr path
+                          "line", jint args.line
+                          "character", jint args.character ]
+                    :> JsonNode
 
-            return this.BuildSignatureHelpResult(path, source, optionsSource, args, checkedResults)
+                let lineCount = source.GetLineCount()
+
+                // An empty buffer has one valid LSP position even if FCS reports zero lines.
+                if args.line < 0 || args.line >= max 1 lineCount then
+                    return invalidPosition "line must be a zero-based line in the source."
+                else
+                    let lineText = if lineCount = 0 then "" else source.GetLineString(args.line)
+
+                    if args.character < 0 || args.character > lineText.Length then
+                        return invalidPosition "character must be a zero-based UTF-16 offset in the source line."
+                    else
+                        // Enter the argument list before asking FCS: at an inner call's `(`,
+                        // the unadjusted position can still resolve to the outer call.
+                        let column =
+                            if args.character < lineText.Length && lineText[args.character] = '(' then
+                                args.character + 1
+                            else
+                                args.character
+
+                        let callSite = Position.mkPos (args.line + 1) column
+
+                        let! options, optionsSource =
+                            this.ResolveProjectOptions(path, text, args.projectPath, args.projectOptions)
+
+                        // Use the parse result returned alongside the type-check of this exact buffer.
+                        let! parseResults, checkAnswer =
+                            checker.ParseAndCheckFileInProject(path, 0, source, options) |> asTask
+
+                        let checkedResults =
+                            match checkAnswer with
+                            | FSharpCheckFileAnswer.Succeeded results -> Some results
+                            | FSharpCheckFileAnswer.Aborted -> None
+
+                        return
+                            this.BuildSignatureHelpResult(
+                                path, source, optionsSource, args, callSite, parseResults, checkedResults
+                            )
         }
 
     // ─── fcs_suggest_open (#67) ──────────────────────────────────────────────────

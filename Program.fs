@@ -1071,6 +1071,15 @@ let private mainCore argv =
                         "fcs_signature_help"
                         "Low-level exact-position FCS signature help. Returns overloads/parameters around a call site. line/character are 0-based. Pass projectPath/projectOptions and 'text' when available."
                         (fun args (ct: CancellationToken) ->
+                            let isScript = String.Equals(Path.GetExtension(args.path), ".fsx", StringComparison.OrdinalIgnoreCase)
+                            let hasCommandLineOptions = args.projectOptions |> Option.exists (fun options -> not options.IsEmpty)
+
+                            let args =
+                                if args.projectPath.IsSome || hasCommandLineOptions || isScript then
+                                    args
+                                else
+                                    { args with projectPath = bridge.CurrentProjectPath }
+
                             toolResult (fun () -> runLimited fcsGate ct (fun () -> fcsBridge.SignatureHelp args)))
                     |> unwrapResult
                 )
