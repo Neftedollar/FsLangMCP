@@ -51,11 +51,27 @@ keep benchmark measurements separate from pass/fail correctness tests.
   Record serialized bytes and prove a missing or swapped description is detected.
 - [ ] Commit the tested schema change independently.
 
+### Task 1b: Prevent empty project scans under agent worktrees
+
+**Files:** `ProjectFiles.fs`, `tests/FsLangMcp.Tests/ProjectFilesTests.fs`.
+**Interface:** the shared filter used by project outline, project inspection
+and project review. [Reproduction on 0.21.0](https://github.com/Neftedollar/FsLangMCP/issues/100#issuecomment-7716715697).
+
+- [ ] Prove ordinary files disappear under `.codex/worktrees` and `.claude`;
+  test all three scan defaults and both first-level and nested exclusions.
+- [ ] Bound directory classification to the selected workspace for in-tree
+  sources. Keep the workspace boundary, file-kind rules, case handling, volume
+  roots, link opt-in and exclusions for true cache/build/test folders intact.
+  Preserve conservative classification outside that boundary.
+- [ ] Run the focused ProjectFiles tests red/green. Recheck all three tools
+  over stdio on ordinary vs nested restored copies. Commit independently.
+
 ### Task 2: Cursor and linked-source evidence (#199)
 
 **Files:** `tests/FsLangMcp.Tests/FindCursorBoundaryTests.fs`,
-`tests/FsLangMcp.Tests/FindTests.fs`; reuse #360's
-`scripts/tests/test_set_project_cache_e2e.py` from its own revision.
+`tests/FsLangMcp.Tests/FindTests.fs`; isolate the FCS-only server fixture in
+`scripts/tests/test_set_project_cache_e2e.py` and reuse #360's additional
+tests from its own revision.
 **Interface:** real `FindWithinDeadline` results, serialized phase and coverage
 evidence, unchanged recovery and restart flags.
 
@@ -65,6 +81,10 @@ evidence, unchanged recovery and restart flags.
   retry separately. Require exactly the original error or the injected
   `cursor_validation_incomplete` at the expected step. Check complete coverage
   and physical linked rows on success; mutate coverage to partial to prove rejection.
+- [ ] Separately pin the FCS-only cache test's child FSAC command to an
+  absent executable inside its temporary fixture. A zero-hit lookup otherwise
+  starts a live FSAC, legitimately preventing a no-restart workspace switch.
+  Check with and without FSAC present; do not disable the live runtime smoke.
 - [ ] Fix only demonstrated defects. Repeat the filtered run and the two #360
   stdio cases. Commit isolated changes; keep inconclusive evidence explicit.
 
@@ -86,13 +106,15 @@ JSON containing five elapsed samples, median, maximum, correctness and cache evi
 
 ### Task 4: Documentation, local candidate and release report
 
-**Files:** `docs/roadmap.md`, `docs/release-evidence.md`, `README.md`,
+**Files:** `Program.fs` (routing description only), `docs/roadmap.md`, `docs/release-evidence.md`, `README.md`,
 `CONTRIBUTING.md`, `AGENT_INTEGRATION.md`, `docs/{architecture,getting-started,tools-reference,tools-detailed}.md`.
 **Interface:** one row per tool and release gate; distinguish missing and failed checks.
 
 - [ ] Map each success and applicable error/empty/retry path to evidence;
   compare names to stdio, classify open issues and avoid stale #332 assumptions.
   Explain FCS vs build, F# vs CLR, project reachability and cursor restart rules.
+  Align the line-only private modifier preview in tool help and docs; document
+  ignored compatibility arguments and the workspace-ancestor filtering fix.
 - [ ] Run `dotnet run --project docs/FsLangMcp.Docs.fsproj --no-restore -c Release -- check --strict`;
   require zero errors. Commit docs separately.
 - [ ] From a single clean revision run locked restore, Release build/test/pack
