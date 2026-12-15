@@ -22,6 +22,10 @@ This inventory classifies the 21 issues open during the December 15, 2026 audit,
 | Supporting work | [#213](https://github.com/Neftedollar/FsLangMCP/issues/213) dogfood harness and [#144](https://github.com/Neftedollar/FsLangMCP/issues/144) growth. Neither counts as a third-party stability report. |
 | Unresolved correctness and dependency risks | A missing file can be mislabeled `disconnected` by `fcs_rename_preview` despite a healthy FSAC session. Keep the error classification open; the workaround is not a fix. [#121](https://github.com/Neftedollar/FsLangMCP/issues/121) still needs original-client replay. [#170](https://github.com/Neftedollar/FsLangMCP/issues/170) documents the separately installed runtime tools' dependency risk; the server's package audit does not cover it. |
 
+The [unsaved rename regression](release-evidence.md#unsaved-rename-regression)
+needs the exact candidate's live FSAC check on every CI platform. An older
+smoke checking only the replacement string would miss a stale range.
+
 ## Deferred items / planned work
 
 Ordered roughly by impact, not by date:

@@ -143,7 +143,9 @@ A minimal F# subagent brief skeleton. Embed your task-specific content where ind
 - For unresolved-symbol "what `open` do I add?" lookups: `fcs_suggest_open` needs a
   selected/explicit project; `path`, `text`, and `projectOptions` are ignored.
 - For rename, preview with `fcs_rename_preview`, then obtain the `WorkspaceEdit`
-  from `textDocument_rename`; only the client applies it. `fcs_tests_for_symbol`
+  from `textDocument_rename`. Pass the same full `text` to both for an unsaved
+  buffer. Only the client applies edits: check every affected file is still current.
+  A timeout is not a no-op; do not apply a previous response. `fcs_tests_for_symbol`
   ignores `text` and sweeps saved sources. Test references aren't proof of behavior.
 - For record-field work of any kind: `find` with `kind="field"`. It reports FIVE
   distinct site kinds — `field-set-literal` (`{ Field = ... }`),

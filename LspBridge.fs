@@ -138,7 +138,9 @@ module internal DiagnosticIdentity =
             let uri = Uri(value, UriKind.Absolute)
 
             if uri.IsFile then
-                let decodedPath = Uri.UnescapeDataString(uri.AbsolutePath).Replace('\\', '/')
+                // A backslash is a valid filename character on Unix, not a separator.
+                let decoded = Uri.UnescapeDataString(uri.AbsolutePath)
+                let decodedPath = if OperatingSystem.IsWindows() then decoded.Replace('\\', '/') else decoded
 
                 let hasLeadingWindowsDrive =
                     decodedPath.Length >= 4
@@ -252,6 +254,77 @@ type internal DiagnosticsTarget
                                     diagnostics.DeepClone()
                               ServerVersion = serverVersion
                               ReceivedAt = DateTimeOffset.UtcNow })
+
+// One target per FSAC process. A queued notification from a retired RPC cannot
+// complete a request on its replacement, even if both documents are version 1.
+type internal RenameAnalysisTarget() =
+    let syncRoot = obj()
+    let mutable pending: (string * int * TaskCompletionSource<unit>) option = None
+    let mutable disconnected = false
+
+    // The bridge serializes document requests. Arm before sending didOpen or
+    // didChange so even an immediate notification cannot be lost.
+    member _.Expect(fileKey, version) =
+        let signal = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        lock syncRoot (fun () ->
+            if disconnected then
+                raise (EndOfStreamException("FSAC disconnected before document analysis."))
+
+            pending <- Some(fileKey, version, signal))
+
+        signal.Task :> Task
+
+    member _.Clear() = lock syncRoot (fun () -> pending <- None)
+
+    member _.WaitForAnalysis(ready: Task, timeout: TimeSpan) =
+        task {
+            let start = Stopwatch.GetTimestamp()
+
+            try
+                do! ready.WaitAsync(timeout)
+            with
+            | :? OperationCanceledException ->
+                raise (EndOfStreamException("FSAC disconnected during document analysis."))
+            | :? TimeoutException ->
+                raise (TimeoutException("FSAC did not confirm analysis of the rename buffer in time."))
+
+            let remaining = timeout - Stopwatch.GetElapsedTime(start)
+
+            if remaining <= TimeSpan.Zero then
+                raise (TimeoutException("No time left for FSAC rename after document analysis."))
+
+            return remaining
+        }
+
+    member _.Disconnect() =
+        lock syncRoot (fun () ->
+            disconnected <- true
+
+            match pending with
+            | Some(_, _, signal) -> signal.TrySetCanceled() |> ignore
+            | None -> ())
+
+    [<JsonRpcMethod("fsharp/documentAnalyzed", UseSingleObjectParameterDeserialization = true)>]
+    member _.DocumentAnalyzed(payload: JsonObject) =
+        lock syncRoot (fun () ->
+            match pending with
+            | Some(key, expected, signal) when not (isNull payload) ->
+                match payload["textDocument"] with
+                | :? JsonObject as document ->
+                    match document["uri"], document["version"] with
+                    | (:? JsonValue as path), (:? JsonValue as number) ->
+                        let mutable uri = ""
+                        let mutable version = 0
+
+                        if number.TryGetValue(&version) && version = expected && path.TryGetValue(&uri) then
+                            match DiagnosticIdentity.tryCanonicalFileKeyFromUri uri with
+                            | Some actual when DiagnosticIdentity.pathComparer.Equals(key, actual) ->
+                                signal.TrySetResult(()) |> ignore
+                            | _ -> ()
+                    | _ -> ()
+                | _ -> ()
+            | _ -> ())
 
 // ─── Workspace load notification parsing ──────────────────────────────────────
 
@@ -1242,6 +1315,7 @@ type internal FsAutoCompleteBridge
     let gate = new SemaphoreSlim(1, 1)
     let projectSwitchGate = new SemaphoreSlim(1, 1)
     let documents = ConcurrentDictionary<string, LspDocumentState>(DiagnosticIdentity.pathComparer)
+    let mutable renameAnalysis = RenameAnalysisTarget()
     let diagnostics = ConcurrentDictionary<string, DiagnosticEnvelope>(DiagnosticIdentity.pathComparer)
     // A versionless publishDiagnostics notification cannot identify which
     // didOpen/didChange content it analyzed. Stamp every unproven initial open
@@ -1818,10 +1892,12 @@ type internal FsAutoCompleteBridge
             return completed
         }
 
-    member private this.InvokeLiveUnsafe(jsonRpc: JsonRpc, methodName: string, parameters: JsonObject) : Task<JsonNode> =
+    member private this.InvokeLiveUnsafe
+        (jsonRpc: JsonRpc, methodName: string, parameters: JsonObject, ?remaining: TimeSpan)
+        : Task<JsonNode> =
         task {
             try
-                return! invokeWithTimeout jsonRpc methodName parameters requestTimeout
+                return! invokeWithTimeout jsonRpc methodName parameters (defaultArg remaining requestTimeout)
             with
             | :? TimeoutException as ex ->
                 match rpc with
@@ -2393,6 +2469,10 @@ type internal FsAutoCompleteBridge
 
                 jsonRpc.AddLocalRpcTarget(new WindowMessageTarget(), targetOptions) |> ignore
 
+                let analysisTarget = RenameAnalysisTarget()
+                jsonRpc.AddLocalRpcTarget(analysisTarget, targetOptions) |> ignore
+                renameAnalysis <- analysisTarget
+
                 jsonRpc.StartListening()
 
                 let rootUri = Uri(workspaceRoot).AbsoluteUri
@@ -2469,6 +2549,7 @@ type internal FsAutoCompleteBridge
 
                 jsonRpc.Completion.ContinueWith(
                     (fun (completed: Task) ->
+                        analysisTarget.Disconnect()
                         if Volatile.Read(&activeSessionGeneration) = generation then
                             workspaceReady <- false
 
@@ -2521,7 +2602,9 @@ type internal FsAutoCompleteBridge
             | None -> return! this.StartLspUnsafe()
         }
 
-    member private this.SyncDocument(jsonRpc: JsonRpc, path: string, providedText: string option) : Task<string> =
+    member private this.SyncDocument
+        (jsonRpc: JsonRpc, path: string, providedText: string option, ?onVersion: (string * int -> unit))
+        : Task<string> =
         task {
             let fullPath = Path.GetFullPath(path)
             let uri = toFileUri fullPath
@@ -2567,6 +2650,8 @@ type internal FsAutoCompleteBridge
                 if generation > 0L && requiresDiagnosticTaint then
                     diagnosticContentTransitionTaints[fileKey] <- generation)
 
+            onVersion |> Option.iter (fun arm -> arm (fileKey, version))
+
             if not opened then
                 let didChangeParams =
                     jobj
@@ -2589,6 +2674,21 @@ type internal FsAutoCompleteBridge
                 return uri
         }
 
+    member private this.RenameDocumentUnsafe(jsonRpc, path, providedText, mkParams) =
+        task {
+            let analysis = renameAnalysis
+            let mutable ready = None
+            let arm key = ready <- Some(analysis.Expect(key))
+
+            try
+                let! uri = this.SyncDocument(jsonRpc, path, providedText, onVersion = arm)
+                let signal = ready |> Option.defaultWith (fun () -> invalidOp "Rename version not registered.")
+                let! remaining = analysis.WaitForAnalysis(signal, requestTimeout)
+                return! this.InvokeLiveUnsafe(jsonRpc, "textDocument/rename", mkParams uri, remaining)
+            finally
+                analysis.Clear()
+        }
+
     // Keep sync + invoke in one critical section so set_project cannot dispose the
     // captured JsonRpc while a request is in flight.
     member private this.WithDocument
@@ -2606,9 +2706,16 @@ type internal FsAutoCompleteBridge
                     if not workspaceReady then
                         return this.NotReadyResponse()
                     else
-                        let! uri = this.SyncDocument(jsonRpc, path, providedText)
-                        let parameters = mkParams uri
-                        let! response = this.InvokeLiveUnsafe(jsonRpc, methodName, parameters)
+                        // didChange is only a notification: FSAC may still return edits for
+                        // the previous buffer. Never expose those as a successful rename.
+                        let! response =
+                            if methodName = "textDocument/rename" then
+                                this.RenameDocumentUnsafe(jsonRpc, path, providedText, mkParams)
+                            else
+                                task {
+                                    let! uri = this.SyncDocument(jsonRpc, path, providedText)
+                                    return! this.InvokeLiveUnsafe(jsonRpc, methodName, mkParams uri)
+                                }
 
                         return
                             this.WithContextMetadata(jobj [ "status", jstr "ok"; "result", response ] :> JsonNode)

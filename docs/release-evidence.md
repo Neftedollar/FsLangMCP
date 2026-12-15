@@ -74,6 +74,17 @@ confirmed failure or a claim that no indirect test exists.
 | `textDocument_formatting` | Live toolchain checks formatted output and real edits via pinned Fantomas/FSAC. | Published stdio rejects missing source. Gap: no-op, unsaved formatting and unavailable formatter through the MCP endpoint. |
 | `textDocument_rename` | Live Quickstart returned `WorkspaceEdit` for both projects with unchanged source hashes; live toolchain covers buffers and recovery after FSAC replacement. | Published stdio rejects missing source. Gap: complete shadowing/aliased-open and no-op matrix; missing file behavior differs from `fcs_rename_preview`. |
 
+### Unsaved rename regression
+
+An earlier edit for `sum` can replace only `plu` in a new `plus` buffer:
+checking `newText` alone misses the trailing letter. [The bridge tests](../tests/FsLangMcp.Tests/LspBridgeTests.fs)
+withhold matching acknowledgements and check the request never leaves the bridge.
+The [live smoke](../scripts/runtime-toolchain.py) now checks both endpoints against
+successive unsaved identifiers of different lengths and applies the exact
+single-file edits in memory. Run it against the installed package. This control
+does not establish freshness of other open files or resolve the separate
+missing-file error classification.
+
 ## Performance replay
 
 Run the performance harness on an idle host with the SDK available on `PATH`.

@@ -175,6 +175,13 @@ The LSP-proxy tools (`textDocument_*`, `fsharp_signature_data`) require project
 preload to have completed and `readiness.lsp` to be `true` before they return
 data. Their responses are bound to `activeProjectPath` and `sessionGeneration`.
 
+Before `textDocument_rename` or `fcs_rename_preview` requests edits, the bridge
+waits for FSAC's `fsharp/documentAnalyzed` for the originating file and document
+version on that connection. This wait shares the LSP request timeout with the
+rename itself. An FSAC override that omits the notification, or a document that
+FSAC cannot analyze, can time out. Check the selected project, its source list
+and your FSAC version. The acknowledgement is not an atomic workspace snapshot.
+
 ## Parallel agent usage
 
 When multiple agents target the same FsLangMCP instance but different projects, pass `projectPath` explicitly on every FCS tool call. FCS caches project-wide results per resolved `.fsproj`, so agents targeting different projects share no stale caches:

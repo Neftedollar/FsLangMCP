@@ -2244,6 +2244,130 @@ let ``SetProject rejects a non-directory workspacePath`` () : Task =
     }
 
 [<Fact>]
+let ``rename acknowledgements distinguish a literal Unix backslash from a directory`` () =
+    if not (OperatingSystem.IsWindows()) then
+        let target = RenameAnalysisTarget()
+        let nested = Path.GetFullPath("nested/Library.fs")
+        let literal = Path.GetFullPath(@"nested\Library.fs")
+        let ready = target.Expect(nested, 1)
+
+        let confirm path =
+            let uri = Uri(path: string).AbsoluteUri
+            target.DocumentAnalyzed(jobj [ "textDocument", jobj [ "uri", jstr uri; "version", jint 1 ] ])
+
+        confirm literal
+        Assert.False(ready.IsCompleted)
+        confirm nested
+        Assert.True(ready.IsCompletedSuccessfully)
+
+[<Fact>]
+let ``rename acknowledgements cannot cross sessions or survive disconnect`` () : Task =
+    task {
+        let key = Path.GetFullPath("Name with spaces.fs")
+        let uri = Uri(key).AbsoluteUri
+        let retired = RenameAnalysisTarget()
+        let current = RenameAnalysisTarget()
+        let retiredWait = retired.Expect(key, 1)
+        let currentWait = current.Expect(key, 1)
+        let ack = jobj [ "textDocument", jobj [ "uri", jstr uri; "version", jint 1 ] ]
+        retired.DocumentAnalyzed(ack)
+        Assert.True(retiredWait.IsCompletedSuccessfully)
+        current.DocumentAnalyzed(null)
+        current.DocumentAnalyzed(jobj [ "textDocument", jobj [ "uri", jstr uri ] ])
+        current.DocumentAnalyzed(jobj [ "textDocument", jobj [ "uri", jstr uri; "version", jstr "1" ] ])
+        Assert.False(currentWait.IsCompleted)
+        current.Disconnect()
+        Assert.True(currentWait.IsCanceled)
+        current.DocumentAnalyzed(ack)
+        Assert.True(currentWait.IsCanceled)
+        Assert.Throws<EndOfStreamException>(fun () -> current.Expect(key, 2) |> ignore) |> ignore
+        return ()
+    }
+
+[<Fact>]
+let ``rename never asks for edits before FSAC confirms this document version`` () : Task =
+    task {
+        let root = Directory.CreateTempSubdirectory("fslangmcp_rename_ack_").FullName
+
+        try
+            let project = Path.Combine(root, "App.fsproj")
+            let source = Path.Combine(root, "Name with space.fs")
+            let script = Path.Combine(root, "fsac.fsx")
+            let requests = Path.Combine(root, "requests")
+            let disk = "module Test\nlet sum = 1\n"
+            File.WriteAllText(project, "<Project />")
+            File.WriteAllText(source, disk)
+            let requestLine = "        let methodName = root.GetProperty(\"method\").GetString()"
+
+            // Never send the exact acknowledgement for versions 2 or 3.
+            // A missed signal, stale match, or notification for another URI must
+            // not authorize sending textDocument/rename, even if it would return null.
+            let record =
+                $"""{requestLine}
+        if methodName = "textDocument/rename" then
+            System.IO.File.AppendAllText({JsonSerializer.Serialize(requests)}, "R")"""
+
+            let notifications =
+                """
+    else
+        let name = root.GetProperty("method").GetString()
+        if name = "textDocument/didOpen" || name = "textDocument/didChange" then
+            let doc = root.GetProperty("params").GetProperty("textDocument")
+            let uri = doc.GetProperty("uri").GetString()
+            let version = doc.GetProperty("version").GetInt32()
+            let publish (path: string) (number: int) =
+                let frame =
+                    JsonSerializer.Serialize(
+                        {| jsonrpc = "2.0"
+                           method = "fsharp/documentAnalyzed"
+                           ``params`` = {| textDocument = {| uri = path; version = number |} |} |})
+                Console.Out.Write("Content-Length: " + string (Encoding.UTF8.GetByteCount(frame)) + "\r\n\r\n" + frame)
+                Console.Out.Flush()
+            if version = 1 || version = 4 then
+                publish uri version
+            else
+                publish (uri + ".other") version
+                publish uri (version - 1)
+                publish uri (version + 1)
+"""
+            File.WriteAllText(script, fakeFsacScript.Replace(requestLine, record) + notifications)
+
+            use bridge =
+                new FsAutoCompleteBridge(
+                    fsacCommandOverride = "dotnet",
+                    fsacArgsOverride = [ "fsi"; "--exec"; script ],
+                    requestTimeoutOverride = TimeSpan.FromSeconds(1.0),
+                    evaluatedSourceFilesProvider = (fun _ -> Task.FromResult(Ok [| source |]))
+                )
+
+            let! selected = selectWorkspace bridge project true
+            Assert.Equal("ok", selected["status"].GetValue<string>())
+
+            let rename text =
+                bridge.Rename({ path = source; line = 1; character = 5; newName = "total"; text = text })
+
+            let! first = rename None
+            Assert.Equal("ok", first["status"].GetValue<string>())
+            Assert.Equal("R", File.ReadAllText(requests))
+            let unsaved = Some(disk.Replace("sum", "plus"))
+
+            let! preview =
+                bridge.RenamePreview({ path = source; line = 1; character = 5; newName = "total"; text = unsaved })
+
+            Assert.Equal("infrastructure_error", preview["status"].GetValue<string>())
+            Assert.Equal("timeout", preview["errorKind"].GetValue<string>())
+            Assert.True(preview["retryable"].GetValue<bool>())
+            let! _ = Assert.ThrowsAsync<TimeoutException>(fun () -> rename unsaved :> Task)
+            Assert.Equal("R", File.ReadAllText(requests))
+            let! recovered = rename None
+            Assert.Equal("ok", recovered["status"].GetValue<string>())
+            Assert.Equal("RR", File.ReadAllText(requests))
+            Assert.Equal(disk, File.ReadAllText(source))
+        finally
+            Directory.Delete(root, true)
+    }
+
+[<Fact>]
 let ``RenamePreview reports missing FSAC executable as infrastructure error`` () : Task =
     task {
         let root = Path.Combine(Path.GetTempPath(), $"fslangmcp_rename_infra_{Guid.NewGuid():N}")

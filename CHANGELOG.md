@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Both rename tools wait for FSAC to analyze the exact version of the originating
+  document before requesting edits. Rapid buffer changes could otherwise return
+  ranges for a previous identifier. A server that does not acknowledge the version
+  can now time out instead of returning an unverified edit or an empty result.
 - A trusted file `check` no longer certifies a script fallback when an automatically
   discovered project fails to load. It returns `unknown` as for an explicit project.
   A recognized NuGet asset-reader failure now suggests restoring with the same SDK.
