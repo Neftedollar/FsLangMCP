@@ -8,6 +8,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- All 193 direct MCP input properties carry help in `tools/list`; the 35 tool names
+  and released 0.21.0 input shapes are unchanged. `find.kind=symbol` includes
+  definitions and references. The `fcs_make_internal_visible` preview selects by line
+  and ignores its required compatibility column; the schema also identifies ignored
+  arguments on `fcs_suggest_open` and `fcs_tests_for_symbol`.
+
+### Fixed
+
+- Workspace scan exclusions no longer drop project files merely because a checkout
+  has a cache-named ancestor (such as `.codex`). In-workspace build/cache filters and
+  conservative filtering of external links still apply.
+- `fcs_nuget_members` resolves supported overload accessibility and abstractness by
+  metadata identity, not just name, and no longer collapses distinct generic overloads
+  merely because their display signatures collide.
+- File outline, symbol lookup, and FCS signature help reuse the selected project's
+  evaluated options when it owns the file, including linked and project-listed unsaved
+  sources. `fcs_symbol_at_word` no longer invents local paths for foreign declarations;
+  `fcs_signature_help` resolves ordinary call-site overloads again.
+- Selected `.sln` and `.slnx` workspaces load the existing F# members in FSAC. The
+  Quickstart demonstrates read-only cross-project rename in Domain and App.
+- Analyzer diagnostics recognize the configured CLI, distinguish successful empty
+  reports from unavailable or failed runs, and preserve partial solution evidence.
+
+### Tests and documentation
+
+- Added repeatable release performance controls and an original-client binding replay
+  procedure, plus regressions for response-budget expiry, linked sources, and schema help.
+
 ## [0.21.0] - 2026-11-25
 
 This pre-1.0 minor release changes some MCP responses. Clients that match

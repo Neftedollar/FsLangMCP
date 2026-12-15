@@ -28,7 +28,7 @@ These two tools replace the legacy search/check entry points removed in v0.11.0.
 - `queries` — 1–50 distinct non-blank names after trimming; selects count-only inventory and
   cannot be combined with `query`
 - `countsOnly` — defaults to `true` with `queries`; omitted for legacy single-query site search
-- `kind` — `auto` | `symbol` | `members` | `field` | `definition` | `position` (default: `auto`; unions symbol/member/field sites)
+- `kind` — `auto` | `symbol` | `members` | `field` | `definition` | `position`. `symbol` includes definitions and references; `definition` returns only definitions. `auto` (default) unions symbol/member/field sites.
 - `member` — narrow to a specific member name when `kind=members`
 - `field` — with `kind=field`, `query` is the declaring record type and `field` selects its field;
   alternatively use exact `query="Card.Name"` without `field`. Bare field names are not resolved
@@ -332,6 +332,7 @@ an exhaustive continuation.
 **Key args:**
 - `path` (required) — absolute path to `.fs` file
 - `summaryOnly` — `true` (default) for headers+counts+attributes; `false` for full name/kind/range/signature/accessibility/attributes entries
+- `text` — full unsaved buffer; see [source context and reachability](tools-detailed.md#source-context-and-reachability) for project-listed and linked files
 
 **Use when:** Understanding a single file's structure before editing it.
 
@@ -369,11 +370,13 @@ The response includes `evaluation.status`, `evaluation.source`, `evaluation.impo
 **Key args:**
 - `path` (required) — absolute path to `.fs` file
 - `line` (required) — 0-based line number
-- `word` (required) — the word/identifier to look up
+- `word` — optional identifier filter; omit to consider all candidates on the line
 - `occurrence` — 0-based candidate index (0 selects the first match, 1 the second). Omitted or negative requires a unique candidate; multiple matches return `ambiguous_word`.
+- `text` — optional full unsaved buffer; see [source context and reachability](tools-detailed.md#source-context-and-reachability)
 
 **Response coordinates:** `line` and `candidate`/`candidates` line/columns are 0-based.
 `definitionRange` uses 1-based lines and 0-based columns. End columns are exclusive.
+An external symbol can resolve with a null `definitionRange`: the tool does not turn a foreign compiler path into a local source location.
 
 **Use when:** Inspecting what a specific identifier means without knowing its exact column.
 
@@ -410,6 +413,10 @@ The response includes `evaluation.status`, `evaluation.source`, `evaluation.impo
 
 **Purpose:** Fetch a file's diagnostics, then request code-action fixes for each and group them per diagnostic: range, severity, code, message, and available fixes with titles and edit summaries.
 
+The tool describes suggested fixes; it does not apply them or guarantee their
+validity. For a changed buffer, `unknown` / `diagnostics_stale` means FSAC did
+not supply diagnostics proven current for that buffer, not that there are no fixes.
+
 **Key args:**
 - `path` (required) — absolute path to the file
 - `line` / `character` — narrow to one position (otherwise all diagnostics)
@@ -437,7 +444,10 @@ The response includes `evaluation.status`, `evaluation.source`, `evaluation.impo
 
 **Key args:**
 - `symbolName` (required) — the unresolved name
+- `projectPath` — explicit `.fsproj`, or select a project first with `set_project`
 - `includeReferences` — include referenced assemblies (default `true`)
+
+`path`, `text`, and `projectOptions` are accepted but ignored for compatibility; they do not select or modify the project context.
 
 **Use when:** `check` reports "X is not defined" and you need the right namespace or module to open.
 
@@ -455,7 +465,9 @@ The response includes `evaluation.status`, `evaluation.source`, `evaluation.impo
 - `newName` (required) — the new name
 - `text` — pass unsaved buffer content
 
-**Use when:** Checking blast radius before committing a rename. Use `textDocument_rename` to apply the actual change.
+**Use when:** Checking blast radius before committing a rename. Request the `WorkspaceEdit` with `textDocument_rename`, then apply it in the client. Neither call writes files.
+
+If a nonexistent `path` has no buffer, the preview can return a retryable `infrastructure_error` / `disconnected` even in a healthy FSAC session. Check the absolute path and supply the buffer at a project-listed source path before assuming the child needs a restart.
 
 ---
 
@@ -485,11 +497,12 @@ whole site set is delivered, while `observedCrossProject` describes the current 
 
 ### `fcs_make_internal_visible`
 
-**Purpose:** Drop the `private` keyword from a declaration at a position. Returns a non-destructive workspace edit `{ status, edits, appliedPreview, originalLineText }` — does not write the file.
+**Purpose:** Preview removing `private` from a declaration selected by line. Returns `{ status, edits, appliedPreview, originalLineText }` without writing the file.
 
 **Key args:**
 - `path` (required)
-- `line` / `character` (required, 0-based)
+- `line` (required, 0-based) — declaration line to scan
+- `character` (required, 0-based) — retained for compatibility; ignored, so it cannot disambiguate declarations on the same line
 
 **Use when:** Tests need to call internal members. Apply the returned edit, then verify with `check`.
 
@@ -502,6 +515,7 @@ whole site set is delivered, while `observedCrossProject` describes the current 
 **Key args:**
 - `symbolQuery` (required) — symbol name to look for in test files
 - `projectPath` — optional after `set_project`
+- `text` — ignored for compatibility; this sweep reads project sources on disk
 - `maxResults` / `cursor` — page reference sites (default page size: 100)
 - `timeoutMs` — non-negative whole-sweep wall-clock budget (default: 120000)
 
@@ -527,13 +541,17 @@ dependencies before it can resolve those test references.
 
 ### `fcs_dead_code`
 
-**Purpose:** List likely-unused `private` / `internal` bindings as cleanup candidates. Sweeps the project via `GetAllUsesOfAllSymbols` and flags symbols whose only use is their own definition. Public symbols excluded by default.
+**Purpose:** List likely-unused `private` / `internal` bindings as cleanup candidates. Sweeps the selected project or solution members via `GetAllUsesOfAllSymbols` and flags definitions with no observed non-definition use in that sweep. Public symbols are excluded by default.
 
 **Key args:**
 - `projectPath` — optional after `set_project`
 - `includePublic` — extend scan to public symbols
 
 **Use when:** Identifying dead code before a cleanup pass. Always verify candidates with `find` before removing.
+
+References in other swept projects keep a symbol off the candidate list. References
+outside the sweep, dynamic uses, and test-only versus production use are not
+classified. For test references, also inspect `fcs_tests_for_symbol` and its coverage.
 
 **Coverage:** `succeeded` and `complete: true` mean all discovered F# projects were scanned. `partial` means some were scanned; candidates are provisional because unscanned projects may contain uses. `unknown` means none were scanned. Check `projectsRequested`, `projectsScanned`, and `projectFailures` (project path, error kind, and message). An empty candidate list is not a clean result unless coverage is complete.
 
@@ -556,7 +574,7 @@ dependencies before it can resolve those test references.
 
 ### `fcs_public_api`
 
-**Purpose:** Emit the project's full public API surface — every public type and member with signatures — sorted stably by `fullName` then member name. Two snapshots diff cleanly.
+**Purpose:** Emit the F# public declaration surface with signatures, sorted stably by `fullName` then member name. Diff two F# snapshots with this tool; inspect a built assembly to compare CLR exports.
 
 **Key args:**
 - `projectPath` — optional after `set_project`
@@ -609,6 +627,14 @@ true` flags a budget-close specifically; either close reason adds a `hint` namin
 - `severity` — filter by severity
 
 **Use when:** Reading analyzer findings after wiring up analyzers. `project_health` reports whether analyzers are configured; this reports the actual diagnostics.
+
+Run only in a trusted workspace with a trusted CLI and plugins. The server resolves
+`fsharp-analyzers` on its `PATH`; you configure the CLI's plugin discovery separately
+(for example, its default `packages/Analyzers` location). Project package references
+indicate setup, not plugins that the server will install or load automatically.
+Set `FSLANGMCP_DISABLE_ANALYZER_RUN=1` on the server to disable analyzer execution.
+`no_analyzers`, `analyzers_configured` (disabled or unavailable runner), and `run_failed`
+are not successful empty diagnostic sets. Check `partial` and per-project evidence before trusting zero.
 
 ---
 
@@ -715,7 +741,7 @@ above for free-form agent flows.
 
 **Key args:** `path`, `line`, `character` (0-based), `newName`, `text` (unsaved content)
 
-**Use when:** Applying a rename after `fcs_rename_preview` confirms the blast radius. Handles shadowing and aliased opens safely.
+**Use when:** Requesting the semantic edit after `fcs_rename_preview` confirms the scope. Inspect and apply the returned `WorkspaceEdit` in the client; the server does not write files.
 
 ---
 
@@ -724,6 +750,8 @@ above for free-form agent flows.
 **Purpose:** Exact-position FCS signature help around a call site. Returns overloads and parameters.
 
 **Key args:** `path`, `line`, `character` (0-based), `text` (unsaved content), `projectPath` / `projectOptions`
+
+Use an exact call-site position. See [source context and reachability](tools-detailed.md#source-context-and-reachability) for project or script selection.
 
 **Use when:** Low-level call-site signature inspection when FSAC's view isn't sufficient.
 
@@ -743,7 +771,7 @@ above for free-form agent flows.
 
 ### `fslangmcp_version`
 
-**Purpose:** Returns the installed FsLangMCP product version and name. Zero-arg (`{}`). No project context required; no side effects.
+**Purpose:** Returns the current server process's product version and name. It may differ from the installation on disk after an update. Pass `{}`; no project context or side effects.
 
 **Use when:** Filing UX feedback (include the version so reports can be matched to a release). Also surfaced in `set_project` and `fsharp_runtime_status` responses.
 

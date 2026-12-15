@@ -1,6 +1,6 @@
 # Agent Integration Guide
 
-This document describes a recommended workflow for AI coding agents (Claude Code, Cursor, GitHub Copilot CLI, Codex, etc.) that delegate F# work to subagents and use FsLangMCP as the semantic-query layer. It targets the 35-tool v0.19.0 surface and is opinionated — the patterns here came from real production multi-agent runs and have been refined through ~12 subagent sessions and ~700 tool calls against this server.
+This guide recommends how to use FsLangMCP's 35-tool surface when delegating F# work to AI coding agents. The patterns grew out of multi-agent runs; they do not establish compatibility with every client or version.
 
 ## Why this guide exists
 
@@ -33,8 +33,12 @@ Drop this into your project's `CLAUDE.md` (Claude Code), your `.cursorrules` (Cu
     `fcs_find_symbol`, `fcs_project_symbol_uses`, `fcs_find_member_usages`,
     `fcs_record_field_audit`, `textDocument_references`, and
     `textDocument_definition` were removed in v0.11.0; use `find` instead.
-    For exhaustive refactor counts, require both `coverage.complete=true` and
-    `resolution.complete=true`; follow `nextCursor` while `truncated=true`.
+    `kind=symbol` includes references; use `definition` to exclude them.
+    For exhaustive counts, require `coverage.complete=true` and complete delivery
+    (`resolution.complete=true` on a single response, or the full cursor sequence).
+    No cursor is not proof of completeness. Restart without a stale/mismatched
+    cursor or after incomplete first-page discovery; retry the same cursor only
+    when `retrySameCursor=true`.
   - **"Did my edit compile?"** → `mcp__fslangmcp__check` (one
     `clean` / `errors` / `unknown` verdict from a FRESH in-process
     type-check for the current FCS/check profile — no stale-`{}` false-clean).
@@ -48,6 +52,10 @@ Drop this into your project's `CLAUDE.md` (Claude Code), your `.cursorrules` (Cu
     back to a legacy tool name.
   - Other entry points as needed: `project_health`, `fcs_project_outline`,
     `fcs_symbol_at_word`.
+    For a linked or unsaved source, use the `.fsproj` whose evaluated compile
+    items list it. `fcs_symbol_at_word` can omit `word`; omitted/negative
+    `occurrence` requires exactly one candidate. A missing definition range is
+    not a source path to invent.
 - `rg` remains correct for non-F# files (`.fsproj`, `paket.dependencies`,
   `Directory.Packages.props`, CI YAML) and textual idiom counts.
 
@@ -121,8 +129,10 @@ A minimal F# subagent brief skeleton. Embed your task-specific content where ind
 - `rg` is OK for non-F# files (.fsproj, .md, .json, .yml).
 - Before treating a `find` result as an exhaustive refactor plan, inspect both
   `coverage.complete` (all requested projects analyzed) and `resolution.complete`
-  (the response contains the whole site set). Follow `nextCursor` while
-  `truncated=true`; a final cursor page still omits earlier pages by itself.
+  (a single response contains the whole site set). If paginated, follow every
+  `nextCursor`; a final page omits earlier pages. A cursorless partial result
+  needs a fresh first page after addressing coverage. A stale/mismatched cursor
+  also needs a restart; retry the same cursor only on `retrySameCursor=true`.
 - Treat `check(clean)` as evidence for the current FCS/check profile, not every
   build configuration. Before merge or release, run
   `dotnet build -c Release --warnaserror` to catch Release-only diagnostics such
@@ -130,8 +140,11 @@ A minimal F# subagent brief skeleton. Embed your task-specific content where ind
 - For NuGet third-party type enumeration: `fcs_nuget_types` (one package or
   assembly — `packageId` takes either spelling) and `fcs_referenced_symbols`
   (cross-assembly search), both shipped v0.7.0.
-- For unresolved-symbol "what `open` do I add?" lookups:
-  `fcs_suggest_open` (shipped v0.9.0).
+- For unresolved-symbol "what `open` do I add?" lookups: `fcs_suggest_open` needs a
+  selected/explicit project; `path`, `text`, and `projectOptions` are ignored.
+- For rename, preview with `fcs_rename_preview`, then obtain the `WorkspaceEdit`
+  from `textDocument_rename`; only the client applies it. `fcs_tests_for_symbol`
+  ignores `text` and sweeps saved sources. Test references aren't proof of behavior.
 - For record-field work of any kind: `find` with `kind="field"`. It reports FIVE
   distinct site kinds — `field-set-literal` (`{ Field = ... }`),
   `field-set-update` (`{ x with Field = ... }`), `field-set-mutation`

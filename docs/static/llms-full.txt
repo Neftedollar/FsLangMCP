@@ -39,6 +39,10 @@ The server can also preload a project with `fslangmcp --project /absolute/path/t
 
 Use `find` and `check` as the primary entry points. The remaining tools provide file and project outlines, compile-order inspection, symbol information, diagnostics and code actions, rename previews, refactor impact, dead-code scans, test discovery, formatting, and runtime health.
 
+On the restored `examples/quickstart/Quickstart.slnx`, require both LSP and project-options readiness. `find {"query":"Order"}` returns 17 sites. `find {"query":"Order","kind":"field","field":"Id"}` returns two constructions and one read. `find {"query":"describe","kind":"definition"}` points to `Domain/Order.fs` at 13:8 (1-based line, 0-based column). `fcs_rename_preview` at zero-based `line:12,character:9`, with `newName:"describeOrder"`, previews two edits in Domain and App. Request `textDocument_rename` for the `WorkspaceEdit`; apply it in the client. Neither call writes files.
+
+`find(kind="symbol")` includes definitions and references. When investigating a file, choose the actual compiling `.fsproj`, especially for a linked file; unsaved text does not create project membership. `fcs_symbol_at_word` accepts an optional `word` and needs a unique candidate unless you pass an explicit 0-based `occurrence`. External symbols may resolve without a local definition range. `fcs_suggest_open` ignores `path`, `text`, and `projectOptions`; `fcs_tests_for_symbol` ignores `text`. `fcs_make_internal_visible` selects by 0-based `line`; the required `character` is ignored.
+
 ## Search completeness
 
 `find` separates two kinds of completeness:
@@ -46,7 +50,7 @@ Use `find` and `check` as the primary entry points. The remaining tools provide 
 - `coverage.complete=true` means every requested project was analyzed.
 - `resolution.complete=true` means the current response contains the complete site set from offset zero.
 
-A paginated or capped response is not exhaustive even when the project sweep completed. Follow `nextCursor` while `truncated=true` and reconcile collected sites with `totalEstimate.sites`.
+A paginated or capped response is not exhaustive even when the project sweep completed. Follow `nextCursor` when present and reconcile the sequence with `totalEstimate.sites`. No cursor does not imply completeness. Restart from page one after incomplete discovery, `cursor_stale`, or `cursor_query_mismatch`. For `cursor_validation_incomplete` with `retrySameCursor=true`, retry the same cursor with a larger `timeoutMs`.
 
 An incomplete zero is reported as indeterminate rather than a confident absence. Inspect the per-project ledger and any FSAC fallback state before treating a miss as proof that a symbol does not exist.
 

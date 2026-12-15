@@ -127,7 +127,7 @@ The fields are absent when constructor identity or attribution is uncertain, and
 |------|--------------|
 | `fcs_rename_preview` | Preview a semantic rename's full impact (edits grouped by file, with before/after text) without writing. |
 | `fcs_refactor_impact` | Blast-radius preview: uses, tests, compile order, public API — all orchestrated in one call. |
-| `fcs_make_internal_visible` | Drop `private` from a declaration at a position; returns a workspace edit, writes nothing. |
+| `fcs_make_internal_visible` | Preview removing `private` from a declaration selected by line; `character` is required but ignored. Writes nothing. |
 | `fcs_tests_for_symbol` | Coverage-aware, bounded test-project sweep. Returns reference sites plus enclosing test names, separate site/unique-test counts, pagination, and per-project failure/timeout evidence. |
 
 ### Review / cleanup
@@ -174,27 +174,34 @@ Prefer the semantic tools above for free-form agent flows.
 
 | Tool | What it does |
 |------|--------------|
-| `fslangmcp_version` | Returns installed version. Zero-arg. Use when filing UX feedback. |
+| `fslangmcp_version` | Reports the running server's version, which may differ from the on-disk installation. Pass `{}`. |
 | `fsharp_runtime_status` | Read-only runtime snapshot: heap/GC, FCS cache, project-options load/reload telemetry (`evaluationMode="isolated_helper"`), FSAC working set, and `process.threads`; emits a heuristic restart warning above the anomalous thread threshold. |
 
 ## Example Agent Session
 
+Restore the [two-project Quickstart](examples/README.md), substitute its absolute path for `/abs/quickstart`, and wait for both FSAC and project options to be ready.
+
 ```
-1. set_project  {"projectPath": "/abs/path/MyApp.sln"}
-   → readiness.lsp=true, loadedProjects=[...], fslangmcpVersion="0.19.0"
+1. set_project  {"projectPath": "/abs/quickstart/Quickstart.slnx"}
+   → Domain and App loaded; readiness.lsp=true, readiness.projectOptions=true
 
 2. check  {}
-   → verdict="clean"
+   → verdict="clean", fresh=true
 
-3. find  {"query": "OrderId", "kind": "definition"}
-   → [Domain/Order.fs:12 definition `type OrderId = ...`, ...]
+3. find  {"query": "Order"}
+   → 17 sites across both projects
 
-4. fcs_file_outline  {"path": "/abs/path/Domain/Order.fs"}
-   → module/type headers, memberCounts by kind
+4. find  {"query": "Order", "kind": "field", "field": "Id"}
+   → two record constructions and one field read
 
-5. fcs_rename_preview  {"path": "/abs/path/Domain/Order.fs", "line": 12, "character": 5, "newName": "OrderIdentifier"}
-   → edits grouped by file, totalEdits=7, crossProject=false
+5. find  {"query": "describe", "kind": "definition"}
+   → Domain/Order.fs at 13:8 (1-based line, 0-based column)
+
+6. fcs_rename_preview  {"path": "/abs/quickstart/Domain/Order.fs", "line": 12, "character": 9, "newName": "describeOrder"}
+   → crossProject=true, totalEdits=2, fileCount=2 (Domain and App); no writes
 ```
+
+To rename for real, request `textDocument_rename` and apply its returned `WorkspaceEdit` in the client. Neither tool writes files. A fresh `check` is an FCS verdict, not a substitute for your Release build or tests.
 
 ## Runtime Options
 
@@ -351,8 +358,9 @@ dotnet tool restore
   rejected as busy instead of joining an unbounded queue. The admitted worker
   may continue until FCS returns. Restart FsLangMCP to terminate a genuinely
   stuck in-process compiler operation.
-- FCS tools fall back to script-style inference (`GetProjectOptionsFromScript`) only when no `.fsproj` is found. Diagnostics and symbol data can be incomplete for multi-project solutions in this mode.
-- `project_health` is project-focused — it does not inspect whole solutions or resolve ambiguous directories.
+- For source queries, use the project that actually lists the file, including linked sources or project-listed files whose unsaved text you supply. An unrelated project does not make a file reachable. Use standalone script checking for `.fsx` files outside a project; it does not sweep the solution.
+- `fcs_rename_preview` can report retryable `infrastructure_error` / `disconnected` for a missing file without a buffer even when FSAC is still healthy. Check the path and buffer before restarting.
+- `project_health` can summarize solution members; for an ambiguous directory, choose an explicit `.fsproj`, `.sln` or `.slnx`.
 - `dotnet tool update -g FsLangMcp` does not affect an already-running server process — it's long-lived once your MCP client spawns it. Call `fslangmcp_version` to confirm which version is actually running rather than assuming the on-disk one; version-sensitive testing needs a fresh MCP connection. See [`docs/troubleshooting.md`](docs/troubleshooting.md#version-skew-tools-behave-differently-than-expected).
 
 ## About Tool Dependencies
