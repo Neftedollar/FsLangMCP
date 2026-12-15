@@ -117,6 +117,16 @@ let ``case differences do not select the origin on Unix`` () =
         Assert.Null(result["symbol"])
 
 [<Fact>]
+let ``remote authority does not select a Unix filename containing backslashes`` () =
+    if not (System.OperatingSystem.IsWindows()) then
+        let origin = System.Uri(Path.GetFullPath(@"\\remote\proj\A.fs")).AbsoluteUri
+        let other = "file://remote/proj/A.fs"
+        let ctx = contextFor "renamed" origin 0 5 (Map.ofList [ origin, singleFileSource ]) (fun _ -> None)
+        let result = RenamePreviewShape.build ctx (parse (singleFileEdit.Replace(fileUri, other)))
+        Assert.Null(result["symbol"])
+        Assert.Equal(other, result["files"].AsArray().[0].["file"].GetValue<string>())
+
+[<Fact>]
 let ``build returns no_symbol when the workspace edit has no changes`` () =
     // FSAC returns an empty/absent edit when the position has no renamable symbol.
     let ctx =

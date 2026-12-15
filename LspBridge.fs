@@ -153,7 +153,10 @@ module internal DiagnosticIdentity =
         try
             let uri = Uri(value, UriKind.Absolute)
 
-            if uri.IsFile then
+            // On Unix a remote authority's LocalPath is a UNC-style string.
+            // GetFullPath would turn it into a local filename under the cwd.
+            let remote = not (String.IsNullOrWhiteSpace uri.Host) && uri.Host <> "localhost"
+            if uri.IsFile && (not remote || OperatingSystem.IsWindows()) then
                 // A backslash is a valid filename character on Unix, not a separator.
                 let decoded = Uri.UnescapeDataString(uri.AbsolutePath)
                 let decodedPath = if OperatingSystem.IsWindows() then decoded.Replace('\\', '/') else decoded
@@ -172,7 +175,7 @@ module internal DiagnosticIdentity =
                     && decodedPath[2] = '/'
 
                 let localPath =
-                    if not (String.IsNullOrWhiteSpace uri.Host) && uri.Host <> "localhost" then
+                    if remote then
                         uri.LocalPath
                     elif OperatingSystem.IsWindows() && hasLeadingWindowsDrive then
                         decodedPath.Substring(1).Replace('/', Path.DirectorySeparatorChar)
@@ -3579,12 +3582,10 @@ type internal FsAutoCompleteBridge
 
             let tryReadLines (uri: string) =
                 try
-                    let path = uriToPath uri
-
-                    if File.Exists path then
+                    match DiagnosticIdentity.tryCanonicalFileKeyFromUri uri with
+                    | Some path when File.Exists path ->
                         Some(RenamePreviewShape.splitLines (File.ReadAllText path))
-                    else
-                        None
+                    | _ -> None
                 with _ ->
                     None
 
@@ -3631,7 +3632,7 @@ type internal FsAutoCompleteBridge
                   Line = args.line
                   Character = args.character
                   LookupLines = lookupLines
-                  ResolveProject = uriToPath >> owningProjectFile
+                  ResolveProject = DiagnosticIdentity.tryCanonicalFileKeyFromUri >> Option.bind owningProjectFile
                   UriToDisplay = uriToPath }
 
             try
