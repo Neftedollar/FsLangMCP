@@ -1760,6 +1760,48 @@ type FindTests(fx: FindFixture, output: ITestOutputHelper) =
 
     // ── #131: the find sweep memoizes GetAllUsesOfAllSymbols per project ──────────
     [<Fact>]
+    member _.``find retains recent undo but not every obsolete sweep across same-stat edits``() : Task =
+        task {
+            Assert.True((fx.BuildExitCode = 0), $"Fixture build failed: {fx.BuildLog}")
+            let bridge = FcsBridge()
+            let file = fx.DomainFs
+            let original = File.ReadAllBytes file
+            let stamp = File.GetLastWriteTimeUtc file
+            let request = findArgs fx.Slnx "TraderRole"
+            // These three source versions have equal length and mtime, with the
+            // one new use at a different column. All three projects depend on it.
+            let a = "    let useRole (_: TraderRole) =   42"
+            let b = "    let useRole (_:  TraderRole) =  42"
+            let c = "    let useRole (_:   TraderRole) = 42"
+            let edits =
+                [ a, 20, 0; b, 21, 0; a, 20, 3; c, 22, 0
+                  a, 20, 3; b, 21, 0; b, 21, 3 ]
+
+            try
+                for line, column, hits in edits do
+                    File.WriteAllText(file, domainFs + $"module Extra =\n{line}\n")
+                    File.SetLastWriteTimeUtc(file, stamp)
+                    let! reply = bridge.Find(request)
+                    Assert.Equal("succeeded", gs reply "status")
+                    Assert.Equal(3, gi reply "projectsSwept")
+                    let extra =
+                        (reply["sites"] :?> JsonArray)
+                        |> Seq.filter (fun s -> Path.GetFileName(gs s "file") = "Domain.fs" && (gs s "lineText").Contains("let useRole"))
+                        |> Seq.exactlyOne
+                    Assert.Equal(column, gi extra["range"] "startColumn")
+                    Assert.Equal(column + 10, gi extra["range"] "endColumn")
+                    let uses = reply["cacheState"]["projectUses"]
+                    Assert.Equal(hits, gi uses "hits")
+                    Assert.Equal(3 - hits, gi uses "misses")
+                    Assert.Equal(0, gi uses "incomplete")
+
+                Assert.Equal(6, bridge.ProjectUsesCacheCount)
+            finally
+                File.WriteAllBytes(file, original)
+                File.SetLastWriteTimeUtc(file, stamp)
+        }
+
+    [<Fact>]
     member _.``find caches the per-project sweep: a second find on unchanged projects reuses it (#131)``() : Task =
         task {
             Assert.True((fx.BuildExitCode = 0), $"Fixture build failed (exit {fx.BuildExitCode}):\n{fx.BuildLog}")
@@ -2339,6 +2381,33 @@ type LinkedSourceFixture() =
                 with _ ->
                     ()
 
+let internal requireCompleteLinkedSweep (label: string) (page: JsonNode) =
+    let status = gs page "status"
+    let coverage = page["coverage"]
+    let complete = not (isNull coverage) && coverage["complete"].GetValue<bool>()
+
+    if status <> "succeeded" || not complete then
+        let diagnostic (key: string) =
+            match page[key] with
+            | null -> "<missing or null>"
+            | value ->
+                let json = value.ToJsonString()
+                if json.Length > 4096 then json.Substring(0, 4096) + "..." else json
+
+        let details =
+            [ "outcome"; "coverage"; "scopeNote"; "error"; "resolution"; "perProject"; "phaseTimingsMs" ]
+            |> List.map (fun key -> $"{key}={diagnostic key}")
+            |> String.concat "\n"
+
+        Assert.Fail($"{label}: expected succeeded with complete coverage, got status={status}, complete={complete}.\n{details}")
+
+    Assert.Equal(5, gi coverage "projectsRequested")
+    Assert.Equal(5, gi coverage "projectsAnalyzed")
+
+    for phase in [ "target_discovery"; "project_sweep"; "response_construction" ] do
+        let evidence = Assert.Single(coverage["phases"].AsArray() |> Seq.filter (fun row -> gs row "phase" = phase))
+        Assert.Equal("complete", gs evidence "status")
+
 type FindLinkedSourceTests(fx: LinkedSourceFixture) =
     interface IClassFixture<LinkedSourceFixture>
 
@@ -2356,7 +2425,7 @@ type FindLinkedSourceTests(fx: LinkedSourceFixture) =
                         includeSiteTypes = Some true }
                 )
 
-            Assert.Equal("succeeded", gs find "status")
+            requireCompleteLinkedSweep "Linked Parcel" find
             Assert.Equal(5, gi find "projectsAnalyzed")
 
             // De-duplication by physical location is intact: ONE row, not one per project.
@@ -2408,23 +2477,18 @@ type FindLinkedSourceTests(fx: LinkedSourceFixture) =
                     maxResults = Some maxResults
                     cursor = cursor }
 
+            let requirePhysicalRows (seen: System.Collections.Generic.HashSet<int>) (page: JsonNode) =
+                Assert.Equal(crowdedUses.Length, gi page "totalSites")
+
+                for site in page["sites"].AsArray() do
+                    Assert.Equal(fx.SharedSource, gs site "file")
+                    Assert.Equal("field-set-literal", gs site "kind")
+                    let line = gi site["range"] "startLine"
+                    Assert.True(seen.Add(line), $"Duplicate CrowdedParcel row at {fx.SharedSource}:{line}.")
+
             let! largePage = largeBridge.Find(request 1000 None)
-            let status = gs largePage "status"
-
-            if status <> "succeeded" then
-                let diagnostic (key: string) =
-                    match largePage[key] with
-                    | null -> "<missing or null>"
-                    | value ->
-                        let json = value.ToJsonString()
-                        if json.Length > 4096 then json.Substring(0, 4096) + "..." else json
-
-                let details =
-                    [ "outcome"; "coverage"; "scopeNote"; "error"; "resolution"; "perProject" ]
-                    |> List.map (fun key -> $"{key}={diagnostic key}")
-                    |> String.concat "\n"
-
-                Assert.Fail($"Initial unpaginated find: expected succeeded, got {status}.\n{details}")
+            requireCompleteLinkedSweep "Initial unpaginated find" largePage
+            requirePhysicalRows (System.Collections.Generic.HashSet<int>()) largePage
 
             let targetFromLargePage =
                 (largePage["sites"] :?> JsonArray)
@@ -2441,11 +2505,14 @@ type FindLinkedSourceTests(fx: LinkedSourceFixture) =
             let mutable pages = 0
             let mutable sawBudgetBoundary = false
             let smallBridge = FcsBridge(findResponseBudgetCharsOverride = 12_000)
+            let seen = System.Collections.Generic.HashSet<int>()
 
             while isNull targetFromSmallPages && (cursor.IsSome || pages = 0) do
                 Assert.True(pages < 50, "small-page traversal must terminate")
                 let! page = smallBridge.Find(request 7 cursor)
                 pages <- pages + 1
+                requireCompleteLinkedSweep $"Small find page {pages}" page
+                requirePhysicalRows seen page
                 sawBudgetBoundary <- sawBudgetBoundary || page["sitesTruncatedByBudget"].GetValue<bool>()
 
                 targetFromSmallPages <-

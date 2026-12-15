@@ -93,6 +93,40 @@ let ``build reports the original symbol read from the originating position`` () 
     Assert.Equal("foo", result["symbol"].GetValue<string>())
 
 [<Fact>]
+let ``escaped FSAC drive and client URI use one unsaved origin for edits and symbol`` () =
+    let origin = "file:///D:/Repo%20A/Version.fs"
+    let reply = "file:///d%3A/Repo%20A/Version.fs"
+    let client = if System.OperatingSystem.IsWindows() then origin else origin.Replace("D:", "d:")
+    let texts = Map.ofList [ client, singleFileSource; reply, "let old = 0" ]
+    let ctx = contextFor "renamed" client 0 5 texts (fun _ -> None)
+    let result = RenamePreviewShape.build ctx (parse (singleFileEdit.Replace(fileUri, reply)))
+    let file = result["files"].AsArray().[0]
+    let edit = file["edits"].AsArray().[0]
+    Assert.Equal("let foo = 1", edit["originalLineText"].GetValue<string>())
+    Assert.Equal("let renamed = 1", edit["previewLineText"].GetValue<string>())
+    Assert.Equal("foo", result["symbol"].GetValue<string>())
+    Assert.Equal(client, file["file"].GetValue<string>())
+
+[<Fact>]
+let ``case differences do not select the origin on Unix`` () =
+    if not (System.OperatingSystem.IsWindows()) then
+        let other = "file:///proj/a.fs"
+        let texts = Map.ofList [ fileUri, singleFileSource; other, "let old = 0" ]
+        let ctx = contextFor "renamed" fileUri 0 5 texts (fun _ -> None)
+        let result = RenamePreviewShape.build ctx (parse (singleFileEdit.Replace(fileUri, other)))
+        Assert.Null(result["symbol"])
+
+[<Fact>]
+let ``remote authority does not select a Unix filename containing backslashes`` () =
+    if not (System.OperatingSystem.IsWindows()) then
+        let origin = System.Uri(Path.GetFullPath(@"\\remote\proj\A.fs")).AbsoluteUri
+        let other = "file://remote/proj/A.fs"
+        let ctx = contextFor "renamed" origin 0 5 (Map.ofList [ origin, singleFileSource ]) (fun _ -> None)
+        let result = RenamePreviewShape.build ctx (parse (singleFileEdit.Replace(fileUri, other)))
+        Assert.Null(result["symbol"])
+        Assert.Equal(other, result["files"].AsArray().[0].["file"].GetValue<string>())
+
+[<Fact>]
 let ``build returns no_symbol when the workspace edit has no changes`` () =
     // FSAC returns an empty/absent edit when the position has no renamable symbol.
     let ctx =

@@ -70,8 +70,10 @@ directory, no environment variables, no wrapper script needed.
 
 ## First success path
 
-Run these four tool calls in order. Response shapes below are **illustrative** —
-field names are exact, numeric values will reflect your run.
+Run `dotnet restore /absolute/path/to/examples/quickstart/Quickstart.slnx` first,
+then make these tool calls in order. The abbreviated responses omit fields.
+The counts and cross-project rename were checked over stdio with live FSAC on
+the working build; they are not a promise about older installed packages.
 
 ### 1. Load the solution
 
@@ -90,7 +92,6 @@ Response shape:
 {
   "status": "ok",
   "result": {
-    "fslangmcpVersion": "0.19.0",
     "lspRestartRequested": true,
     "lspRestarted": true,
     "lspReplacedExistingProcess": false,
@@ -129,7 +130,7 @@ Response shape:
   "status": "succeeded",
   "verdict": "clean",
   "analyzed": true,
-  "scope": "project",
+  "scope": "workspace",
   "speed": "trusted",
   "errorCount": 0,
   "warningCount": 0,
@@ -269,8 +270,26 @@ no per-member signatures):
 }
 ```
 
-Pass `summaryOnly: false` to get full per-member signatures. Use `fcs_project_outline`
-(no `path`) for a whole-solution overview.
+Pass `summaryOnly: false` to request full per-member signatures. Use
+`fcs_project_outline` with a `.fsproj` for a project overview.
+
+### 5. Inspect a cross-project rename without writing files
+
+`find {"query":"Order","kind":"field","field":"Id"}` returns two record
+constructions and one read. To locate the callable instead, run
+`find {"query":"describe","kind":"definition"}`. Its range starts at `13:8`
+in `Domain/Order.fs` (1-based line, 0-based column).
+
+Use the zero-based line and a column inside the identifier for `fcs_rename_preview`:
+
+```json
+{"path":"/absolute/path/to/examples/quickstart/Domain/Order.fs","line":12,"character":9,"newName":"describeOrder"}
+```
+
+Expect `crossProject=true`, `totalEdits=2` and `fileCount=2`: one edit in
+`Domain/Order.fs` and one in `App/Program.fs`. For the raw `WorkspaceEdit`,
+call `textDocument_rename` with the same arguments. Neither writes to disk;
+inspect and apply the edit in the client if you intend to rename.
 
 ---
 
@@ -279,9 +298,9 @@ Pass `summaryOnly: false` to get full per-member signatures. Use `fcs_project_ou
 The agent got compiler-resolved, cross-project answers — no grep.
 
 FCS loaded both projects, resolved symbol references across the project boundary,
-and returned structured site data (file, range, kind, lineText) for every use of
-`Order` in the solution. The `check` call type-checked the code from scratch, not
-from a cached or stale build output.
+and returned structured site data (file, range, kind, lineText) for `Order` in
+the solution. The `check` call was a fresh FCS type-check; it did not run the
+build or the console app.
 
 ---
 
@@ -302,7 +321,7 @@ dotnet run --project App/App.fsproj
 
 - **Cross-project find demonstrated**: `Order` is defined in `Domain/Order.fs` and
   constructed in `App/Program.fs`. `find(query="Order")` returns sites from both
-  projects; `rg "Order" Domain/` returns only the definition.
+  projects; searching `Domain/` alone misses the sites in `App/`.
 
 - **Build result**: `dotnet build` exits 0 with 0 warnings and 0 errors on .NET 10.
 
@@ -313,8 +332,5 @@ dotnet run --project App/App.fsproj
 - **`check` gives a fresh verdict**: `verdict: "clean"`, `fresh: true`,
   `groundTruth: true` — not a stale cache read.
 
-- **Response field names are exact**: `totalSites`, `breakdown`, `sites[].kind`,
-  `sites[].symbolFullName`, `sites[].lineText`, `resolution.projectsSwept` all
-  match the v0.19.0 tool implementation.
-
-- **Time to first success: ~3 minutes** (install + bootstrap + four tool calls).
+- **Rename preview is read-only**: FSAC reports edits in both projects, with no
+  change to either source file.

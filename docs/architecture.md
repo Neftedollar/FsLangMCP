@@ -9,7 +9,16 @@ FsLangMcp has one long-lived stdio MCP host. It bridges an MCP client (Claude Co
 - **`fsautocomplete`** — the same LSP server that powers Ionide. Runs as a child process; we speak LSP JSON-RPC over its stdio.
 - **`FSharp.Compiler.Service`** — pulled in as a library and used in-process. Same compiler that `fsautocomplete` itself wraps, but we instantiate our own `FSharpChecker` for tools that need finer control or project-wide queries.
 
-MCP transport is provided by `FsMcp.Server` (a transitive package dependency).
+`FsMcp.Server` and `FsMcp.TaskApi` are direct dependencies for MCP hosting and
+typed tool registration. `FSharp.Compiler.Service` provides compiler semantics,
+`FSharp.SystemTextJson` handles F# JSON shapes, and `Ionide.ProjInfo.FCS` supplies
+evaluated FCS project options. `StreamJsonRpc` carries LSP traffic;
+`Nerdbank.MessagePack`, `Microsoft.NET.StringTools`, and
+`Microsoft.VisualStudio.Threading.Only` are explicit dependency pins. The
+build-only/analyzer references are `FSharp.Analyzers.Build`,
+`G-Research.FSharp.Analyzers`, and `Ionide.Analyzers`; these are distinct from
+external tools installed separately (`fsautocomplete`, `ionide.projinfo.tool`,
+and Fantomas).
 
 ```
   MCP client (Claude/Cursor/Codex)
@@ -39,9 +48,10 @@ Sources live at the repo root (single-project layout). Listed in `<Compile Inclu
 
 | File | Purpose |
 |------|---------|
-| `BoundedCache.fs` | Generic thread-safe FIFO-eviction cache used by the semantic caches. |
+| `BoundedCache.fs` | Thread-safe cache with FIFO eviction by default and optional read-sensitive group limits for symbol uses. |
 | `ProcessRunner.fs` | Bounded external-process execution, output capture, cancellation, and process-tree cleanup. |
 | `Types.fs` | MCP argument records, error types, render-budget settings, and JSON helpers. |
+| `FindInput.fs` | Validates and normalizes site-search and count-only inventory requests. |
 | `SdkPreflight.fs` | Detects unsatisfied `global.json` SDK pins before ProjInfo/FSAC fail opaquely. |
 | `Version.fs` | Exposes the running product version from assembly metadata. |
 | `InstallationHealth.fs` | Detects a stale long-lived global-tool process whose version directory/dependencies were replaced on disk. |
@@ -53,11 +63,16 @@ Sources live at the repo root (single-project layout). Listed in `<Compile Inclu
 | `AnalyzerDiagnostics.fs` | Analyzer SARIF ingestion and analyzer-setup previews. |
 | `LspBridge.fs` | fsautocomplete child-process lifecycle, LSP JSON-RPC client, diagnostics generations, and readiness state. |
 | `MetadataAccessibility.fs` | Reads ECMA-335 method accessibility without loading/executing referenced assemblies. |
+| `FindInventory.fs` | Aggregates count-only requests with shared project coverage and response limits. |
+| `ConstructorDiagnostics.fs` | Adds FCS constructor type context to diagnostics. |
+| `CheckDiagnostics.fs` | Shapes check verdicts and bounded diagnostic responses. |
+| `ScriptChecking.fs` | Resolves standalone script options and checks script diagnostics. |
 | `FcsBridge.fs` | `FSharpChecker`, project-options/results caches, semantic queries, and FCS-backed tool implementations. |
 | `Tools.fs` | Shared tool error envelopes, including stale-installation handling. |
 | `RuntimeStatus.fs` | Pure builder for heap/GC/thread/process/FCS telemetry and high-thread warnings. |
 | `Dispatcher.fs` | Maps consolidated `find`/`check` requests to their FCS/FSAC execution paths. |
 | `McpHost.fs` | MCP host configuration and typed-tool schema adaptation. |
+| `TypedToolDiagnostics.fs` | Registers typed handlers with binding diagnostics and XML-derived argument help. |
 | `Program.fs` | CLI/MCP composition root, tool registration, concurrency gates, and active-context wiring. |
 
 ## Key design choices
@@ -70,6 +85,11 @@ FsLangMcp runs both `fsautocomplete` (child process) AND `FSharp.Compiler.Servic
 - **FCS in-process** is shaped for **agent flows** — "find this symbol's definitions AND references AND source-line context in one call", "audit every construction site of this record field", "validate this snippet against the loaded project's NuGet references", "enumerate types from this referenced assembly". Direct FCS access lets us paginate, group, and structure responses the way agents need without round-tripping through LSP's editor-shaped contracts.
 
 The trade-off is process complexity (we own the FSAC child, bounded evaluation helpers, and a managed `FSharpChecker`) and cache coherence (changes that invalidate one don't automatically invalidate the other — `check` uses a fresh in-process pass by default for that reason). The win is that we get the right surface for both audiences without re-implementing FSAC.
+
+`check` reports the current FCS profile, not the output of MSBuild's compiler,
+analyzers, or tests. `fcs_public_api` similarly describes F# declarations, not
+the CLR exports of a built assembly. Keep the real Release build and relevant
+assembly or behavioral checks in the verification loop.
 
 ### Project-evaluation isolation
 
@@ -90,6 +110,20 @@ not a security sandbox for untrusted MSBuild code.
 fingerprint invalidations, FCS lookup/check behavior and parent thread reclamation.
 The live three-OS workflow runs the same probe against the installed package.
 
+Source-tree filters apply to the workspace-relative path, not to names above
+the workspace root. A checkout under `.codex/worktrees` is therefore not a
+tool-cache exclusion by itself. Build artifacts and caches inside the workspace
+are still filtered; external linked sources keep conservative filtering.
+
+### Analyzer process boundary
+
+`fcs_analyzer_diagnostics` may execute a user-configured `fsharp-analyzers` CLI
+from the server's `PATH` and reads the CLI's SARIF report. Install and configure
+the CLI and its plugins separately; analyzer references in the project are not
+permission to download, discover, or execute arbitrary plugin packages. Use a
+trusted workspace, CLI and plugin set, or configure the server with
+`FSLANGMCP_DISABLE_ANALYZER_RUN=1` to keep analyzer execution off.
+
 ### GC tuning
 
 `runtimeconfig.template.json` ships with:
@@ -98,9 +132,22 @@ The live three-OS workflow runs the same probe against the installed package.
 { "configProperties": { "System.GC.Server": false, "System.GC.Concurrent": true } }
 ```
 
-Workstation GC + Concurrent GC, added in v0.5.1. The motivation: a stdio MCP server is bursty — load project, idle, next request, idle. Server GC commits memory aggressively and only returns it under OS-level pressure, which on dev laptops shows up as alarming RSS growth (gigabytes apparent) without ever triggering a release. Workstation GC returns committed memory promptly while idle.
+Workstation GC + Concurrent GC has been the default since v0.5.1. A stdio server alternates between project analysis and idle time. Server GC can retain more memory between bursts. Neither mode guarantees a drop in resident memory after a request.
 
 Operators with throughput-sensitive workloads can opt back into Server GC via `DOTNET_gcServer=1`. The env var wins over `runtimeconfig`, so the override is non-destructive.
+
+### Symbol-use cache
+
+A completed `find` sweep can keep compiler objects alive. The cache holds at most
+50 entries overall and two per normalized project path, including different
+configurations of that path. Inserting a third snapshot evicts the least recently
+read or inserted one for that path first. Otherwise the global limit applies.
+This leaves room for a recent undo without keeping every edit. Reverting to an
+evicted version costs a new sweep. Reuse still requires the full analysis
+snapshot digest, not just a matching path, timestamp or project ID.
+
+These are entry counts, not byte limits. In-flight requests, other caches and
+FCS may still hold references. Other caches retain their FIFO policy.
 
 ### Tool-description schema
 

@@ -1,7 +1,12 @@
 module internal FsLangMcp.TypedToolDiagnostics
 
 open System
+open System.IO
+open System.Reflection
 open System.Text.Json
+open System.Text.Json.Nodes
+open System.Text.RegularExpressions
+open System.Xml.Linq
 open FsMcp.Core
 open FsMcp.Server
 open ModelContextProtocol
@@ -12,6 +17,59 @@ let private property name (element: JsonElement) =
         match element.TryGetProperty(name: string) with
         | true, value -> Some value
         | _ -> None
+
+let private propertySummaries =
+    lazy
+        let path = Path.ChangeExtension(Assembly.GetExecutingAssembly().Location, ".xml")
+
+        if not (File.Exists path) then
+            Map.empty
+        else
+            let documentation = XDocument.Load path
+
+            documentation.Descendants(XName.Get "member")
+            |> Seq.choose (fun memberDoc ->
+                match Option.ofObj (memberDoc.Attribute(XName.Get "name")),
+                      Option.ofObj (memberDoc.Element(XName.Get "summary")) with
+                | Some name, Some summary when name.Value.StartsWith("P:", StringComparison.Ordinal) ->
+                    let description = Regex.Replace(summary.Value, @"\s+", " ").Trim()
+                    if description.Length = 0 then None else Some(name.Value, description)
+                | Some _, Some _
+                | Some _, None
+                | None, _ -> None)
+            |> Map.ofSeq
+
+let private describeInput (argsType: Type) (definition: ToolDefinition) =
+    match definition.InputSchema, Option.ofObj argsType.FullName with
+    | Some schema, Some typeName ->
+        match property "properties" schema with
+        | Some properties when properties.ValueKind = JsonValueKind.Object ->
+            // CLR reflection represents nested F# types with '+', but XML IDs use '.'.
+            let xmlTypeName = typeName.Replace('+', '.')
+
+            let descriptions =
+                properties.EnumerateObject()
+                |> Seq.choose (fun field ->
+                    if field.Value.ValueKind <> JsonValueKind.Object then None
+                    else
+                        propertySummaries.Value
+                        |> Map.tryFind $"P:{xmlTypeName}.{field.Name}"
+                        |> Option.map (fun description -> field.Name, description))
+                |> Seq.toArray
+
+            if descriptions.Length = 0 then definition
+            else
+                let enriched = JsonNode.Parse(schema.GetRawText()).AsObject()
+                let fields = enriched["properties"].AsObject()
+
+                for name, description in descriptions do
+                    fields[name].AsObject()["description"] <- JsonValue.Create description
+
+                { definition with InputSchema = Some(JsonSerializer.SerializeToElement(enriched)) }
+        | Some _
+        | None -> definition
+    | Some _, None
+    | None, _ -> definition
 
 let private strings (element: JsonElement) =
     if element.ValueKind <> JsonValueKind.Array then Seq.empty
@@ -107,6 +165,7 @@ let private decorate (definition: ToolDefinition) =
                         return raise (McpProtocolException(message, error.ErrorCode))
                 } }
 
-/// Preserve FsMcp's binding semantics and only decorate its pre-handler InvalidParams.
+/// Keep FsMcp's binding semantics while adding input help and pre-handler InvalidParams details.
 let define<'TArgs> name description handler =
-    TypedTool.define<'TArgs> name description handler |> Result.map decorate
+    TypedTool.define<'TArgs> name description handler
+    |> Result.map (fun definition -> definition |> decorate |> describeInput typeof<'TArgs>)

@@ -10,6 +10,7 @@ open System.Threading
 open System.Threading.Tasks
 open FsLangMcp.Types
 open FsLangMcp.ProcessRunner
+open FsLangMcp.ProjectFiles
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.Json.Serialization
@@ -87,6 +88,21 @@ let private releaseOnDispose (semaphore: SemaphoreSlim) =
     { new IDisposable with
         member _.Dispose() = semaphore.Release() |> ignore }
 
+// Only an absent source read is a caller-correctable path error. Startup
+// and transport failures may also throw IOException (or a subclass).
+type private MissingPreviewSource(cause: IOException) =
+    inherit IOException(cause.Message, cause)
+
+let private previewSourceText path providedText =
+    match providedText with
+    | Some _ -> providedText
+    | None ->
+        try
+            Some(File.ReadAllText(Path.GetFullPath(path)))
+        with
+        | :? FileNotFoundException as ex -> raise (MissingPreviewSource ex)
+        | :? DirectoryNotFoundException as ex -> raise (MissingPreviewSource ex)
+
 let rec private classifyRenameInfrastructureError (error: exn) =
     match error with
     // #192: must precede the InvalidOperationException arm — SdkNotFoundException
@@ -94,6 +110,7 @@ let rec private classifyRenameInfrastructureError (error: exn) =
     | SdkPreflight.SdkPinUnsatisfiable _ -> "sdk_not_found", false
     | :? TimeoutException -> "timeout", true
     | :? System.ComponentModel.Win32Exception -> "executable_missing", false
+    | :? MissingPreviewSource -> "file_not_found", false
     | :? IOException
     | :? ObjectDisposedException
     | :? EndOfStreamException -> "disconnected", true
@@ -136,8 +153,13 @@ module internal DiagnosticIdentity =
         try
             let uri = Uri(value, UriKind.Absolute)
 
-            if uri.IsFile then
-                let decodedPath = Uri.UnescapeDataString(uri.AbsolutePath).Replace('\\', '/')
+            // On Unix a remote authority's LocalPath is a UNC-style string.
+            // GetFullPath would turn it into a local filename under the cwd.
+            let remote = not (String.IsNullOrWhiteSpace uri.Host) && uri.Host <> "localhost"
+            if uri.IsFile && (not remote || OperatingSystem.IsWindows()) then
+                // A backslash is a valid filename character on Unix, not a separator.
+                let decoded = Uri.UnescapeDataString(uri.AbsolutePath)
+                let decodedPath = if OperatingSystem.IsWindows() then decoded.Replace('\\', '/') else decoded
 
                 let hasLeadingWindowsDrive =
                     decodedPath.Length >= 4
@@ -153,7 +175,7 @@ module internal DiagnosticIdentity =
                     && decodedPath[2] = '/'
 
                 let localPath =
-                    if not (String.IsNullOrWhiteSpace uri.Host) && uri.Host <> "localhost" then
+                    if remote then
                         uri.LocalPath
                     elif OperatingSystem.IsWindows() && hasLeadingWindowsDrive then
                         decodedPath.Substring(1).Replace('/', Path.DirectorySeparatorChar)
@@ -251,6 +273,77 @@ type internal DiagnosticsTarget
                                     diagnostics.DeepClone()
                               ServerVersion = serverVersion
                               ReceivedAt = DateTimeOffset.UtcNow })
+
+// One target per FSAC process. A queued notification from a retired RPC cannot
+// complete a request on its replacement, even if both documents are version 1.
+type internal RenameAnalysisTarget() =
+    let syncRoot = obj()
+    let mutable pending: (string * int * TaskCompletionSource<unit>) option = None
+    let mutable disconnected = false
+
+    // The bridge serializes document requests. Arm before sending didOpen or
+    // didChange so even an immediate notification cannot be lost.
+    member _.Expect(fileKey, version) =
+        let signal = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        lock syncRoot (fun () ->
+            if disconnected then
+                raise (EndOfStreamException("FSAC disconnected before document analysis."))
+
+            pending <- Some(fileKey, version, signal))
+
+        signal.Task :> Task
+
+    member _.Clear() = lock syncRoot (fun () -> pending <- None)
+
+    member _.WaitForAnalysis(ready: Task, timeout: TimeSpan) =
+        task {
+            let start = Stopwatch.GetTimestamp()
+
+            try
+                do! ready.WaitAsync(timeout)
+            with
+            | :? OperationCanceledException ->
+                raise (EndOfStreamException("FSAC disconnected during document analysis."))
+            | :? TimeoutException ->
+                raise (TimeoutException("FSAC did not confirm analysis of the rename buffer in time."))
+
+            let remaining = timeout - Stopwatch.GetElapsedTime(start)
+
+            if remaining <= TimeSpan.Zero then
+                raise (TimeoutException("No time left for FSAC rename after document analysis."))
+
+            return remaining
+        }
+
+    member _.Disconnect() =
+        lock syncRoot (fun () ->
+            disconnected <- true
+
+            match pending with
+            | Some(_, _, signal) -> signal.TrySetCanceled() |> ignore
+            | None -> ())
+
+    [<JsonRpcMethod("fsharp/documentAnalyzed", UseSingleObjectParameterDeserialization = true)>]
+    member _.DocumentAnalyzed(payload: JsonObject) =
+        lock syncRoot (fun () ->
+            match pending with
+            | Some(key, expected, signal) when not (isNull payload) ->
+                match payload["textDocument"] with
+                | :? JsonObject as document ->
+                    match document["uri"], document["version"] with
+                    | (:? JsonValue as path), (:? JsonValue as number) ->
+                        let mutable uri = ""
+                        let mutable version = 0
+
+                        if number.TryGetValue(&version) && version = expected && path.TryGetValue(&uri) then
+                            match DiagnosticIdentity.tryCanonicalFileKeyFromUri uri with
+                            | Some actual when DiagnosticIdentity.pathComparer.Equals(key, actual) ->
+                                signal.TrySetResult(()) |> ignore
+                            | _ -> ()
+                    | _ -> ()
+                | _ -> ()
+            | _ -> ())
 
 // ─── Workspace load notification parsing ──────────────────────────────────────
 
@@ -1097,7 +1190,7 @@ module internal RenamePreviewShape =
     /// edit at the originating position. None when no covering edit is found.
     let private detectSymbol (ctx: Context) (grouped: (string * JsonNode list) list) : string option =
         grouped
-        |> List.tryFind (fun (uri, _) -> String.Equals(uri, ctx.OriginatingUri, StringComparison.OrdinalIgnoreCase))
+        |> List.tryFind (fun (uri, _) -> uri = ctx.OriginatingUri)
         |> Option.bind (fun (uri, edits) ->
             match ctx.LookupLines uri with
             | None -> None
@@ -1157,8 +1250,19 @@ module internal RenamePreviewShape =
                   "message", jstr reason ]
             :> JsonNode
         | Ok() ->
+            // FSAC can spell the same drive as d%3A instead of D:. Use the
+            // client's URI for the origin before grouping, reading the unsaved
+            // buffer and detecting its symbol. Keep other Unix paths case-sensitive.
+            let origin = DiagnosticIdentity.tryCanonicalFileKeyFromUri ctx.OriginatingUri
+            let normalizeOrigin (uri, edits) =
+                match origin, DiagnosticIdentity.tryCanonicalFileKeyFromUri uri with
+                | Some expected, Some actual when DiagnosticIdentity.pathComparer.Equals(expected, actual) ->
+                    ctx.OriginatingUri, edits
+                | _ -> uri, edits
+
             let grouped =
                 extractFileEdits workspaceEdit
+                |> List.map normalizeOrigin
                 |> List.groupBy fst
                 |> List.map (fun (uri, items) -> uri, (items |> List.collect snd))
 
@@ -1241,6 +1345,7 @@ type internal FsAutoCompleteBridge
     let gate = new SemaphoreSlim(1, 1)
     let projectSwitchGate = new SemaphoreSlim(1, 1)
     let documents = ConcurrentDictionary<string, LspDocumentState>(DiagnosticIdentity.pathComparer)
+    let mutable renameAnalysis = RenameAnalysisTarget()
     let diagnostics = ConcurrentDictionary<string, DiagnosticEnvelope>(DiagnosticIdentity.pathComparer)
     // A versionless publishDiagnostics notification cannot identify which
     // didOpen/didChange content it analyzed. Stamp every unproven initial open
@@ -1721,16 +1826,20 @@ type internal FsAutoCompleteBridge
         fsacArgsOverride
         |> Option.defaultWith (fun () -> Environment.GetEnvironmentVariable("FSAC_ARGS") |> Option.ofObj |> parseArgs)
 
-    let explicitWorkspacePath () =
-        runtimeProjectPath
-        |> Option.filter (fun path ->
-            let ext = Path.GetExtension(path)
+    let isSolutionPath (path: string) =
+        let ext = Path.GetExtension(path)
+        String.Equals(ext, ".sln", StringComparison.OrdinalIgnoreCase)
+        || String.Equals(ext, ".slnx", StringComparison.OrdinalIgnoreCase)
 
-            String.Equals(ext, ".fsproj", StringComparison.OrdinalIgnoreCase)
-            || String.Equals(ext, ".sln", StringComparison.OrdinalIgnoreCase)
-            || String.Equals(ext, ".slnx", StringComparison.OrdinalIgnoreCase))
+    let noExistingFSharpProjectsMessage path = $"Solution contains no existing F# project files: {path}"
 
-    let useAutomaticWorkspaceInit () = explicitWorkspacePath().IsNone
+    let explicitProjectPaths () =
+        match runtimeProjectPath with
+        // FSAC treats each workspaceLoad URI as an MSBuild project, not a solution.
+        | Some path when isSolutionPath path -> Some runtimeLoadedProjects
+        | Some path when String.Equals(Path.GetExtension(path), ".fsproj", StringComparison.OrdinalIgnoreCase) ->
+            Some [| path |]
+        | Some _ | None -> None // Let FSAC discover the workspace for a directory or no selection.
 
     let markWorkspaceReady generation () =
         if Volatile.Read(&activeSessionGeneration) = generation then
@@ -1813,10 +1922,12 @@ type internal FsAutoCompleteBridge
             return completed
         }
 
-    member private this.InvokeLiveUnsafe(jsonRpc: JsonRpc, methodName: string, parameters: JsonObject) : Task<JsonNode> =
+    member private this.InvokeLiveUnsafe
+        (jsonRpc: JsonRpc, methodName: string, parameters: JsonObject, ?remaining: TimeSpan)
+        : Task<JsonNode> =
         task {
             try
-                return! invokeWithTimeout jsonRpc methodName parameters requestTimeout
+                return! invokeWithTimeout jsonRpc methodName parameters (defaultArg remaining requestTimeout)
             with
             | :? TimeoutException as ex ->
                 match rpc with
@@ -2003,10 +2114,19 @@ type internal FsAutoCompleteBridge
                         // process exists, and leave the active context untouched.
                         // Off the dispatch thread: the (cached, once-per-process) SDK
                         // enumeration spawns `dotnet --list-sdks`.
-                        // listProjects is pure solution-file parsing (no MSBuild), so it is
+                        // discoverProjects is pure solution-file parsing (no MSBuild), so it is
                         // safe to enumerate before the pre-flight; a nested global.json under
                         // one member project would kill FSAC just as effectively as the root.
-                        let loadedProjects = FsLangMcp.ProjectFiles.SolutionParsing.listProjects projectPath
+                        let discoveredProjects = SolutionParsing.discoverProjects projectPath
+
+                        let loadedProjects =
+                            discoveredProjects
+                            |> Array.filter SolutionParsing.isLoadable
+                            |> Array.map SolutionParsing.projectPath
+
+                        let isSolution = isSolutionPath projectPath
+                        let restartLsp = args.restartLsp |> Option.defaultValue true
+                        let noLspProjects = isSolution && Array.isEmpty loadedProjects
 
                         // FSAC calls Init.init with its *process working directory*, which
                         // StartLspUnsafe sets to the resolved workspace root — so the
@@ -2035,11 +2155,15 @@ type internal FsAutoCompleteBridge
                         match sdkVerdict with
                         | SdkPreflight.SdkNotFound(pin, installedSdks) ->
                             return SdkPreflight.toEnvelope pin installedSdks
+                        // A no-restart call may still select declared-but-missing
+                        // projects for FCS coverage, without claiming FSAC loaded them.
+                        | SdkPreflight.Proceed when noLspProjects && (restartLsp || Array.isEmpty discoveredProjects) ->
+                            return
+                                jobj
+                                    [ "status", jstr "invalid_args"
+                                      "message", jstr (noExistingFSharpProjectsMessage projectPath) ]
+                                :> JsonNode
                         | SdkPreflight.Proceed ->
-
-                        let isSolution =
-                            projectPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase)
-                            || projectPath.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase)
 
                         let requestedWorkspace =
                             args.workspacePath
@@ -2056,7 +2180,6 @@ type internal FsAutoCompleteBridge
                                     resolveWorkspaceFromProjectPath projectPath)
 
                         let! evaluatedSourceFiles = resolveEvaluatedSourceFiles loadedProjects
-                        let restartLsp = args.restartLsp |> Option.defaultValue true
                         let mutable lspWasRunning = false
                         let mutable restartRequired = false
 
@@ -2068,16 +2191,15 @@ type internal FsAutoCompleteBridge
                             let sameContext =
                                 runtimeProjectPath |> Option.exists (pathsEqual projectPath)
                                 && runtimeWorkspaceRoot |> Option.exists (pathsEqual resolvedWorkspace)
-
-                            let retainAnalysis =
-                                args.restartLsp = Some false
-                                && sameContext
                                 && runtimeLoadedProjects.Length = loadedProjects.Length
                                 && Array.forall2 pathsEqual runtimeLoadedProjects loadedProjects
 
+                            let retainAnalysis = not restartLsp && sameContext
+
                             if not restartLsp && lspWasRunning && not sameContext then
-                                // Do not create split-brain state: the advertised target and
-                                // live FSAC must always identify the same workspace.
+                                // A solution path can stay the same while its loadable
+                                // members change. Do not advertise a new inventory for
+                                // the old FSAC workspace load.
                                 restartRequired <- true
                             else
                                 // A completed RPC/process pair is not reusable. Reap it even
@@ -2122,7 +2244,7 @@ type internal FsAutoCompleteBridge
                                     [ "status", jstr "restart_required"
                                       "message",
                                       jstr
-                                          "A live fsautocomplete session is bound to another project context. Retry with restartLsp=true; the active context was not changed."
+                                          "A live fsautocomplete session is bound to a different project context or project inventory. Retry with restartLsp=true; the active context was not changed."
                                       "requestedProjectPath", jstr projectPath
                                       "activeProjectPath",
                                       runtimeProjectPath |> Option.map jstr |> Option.defaultValue null
@@ -2230,6 +2352,7 @@ type internal FsAutoCompleteBridge
             let command = fsacCommand ()
             let args = fsacArgs ()
             let workspaceRoot = getWorkspaceRoot ()
+            let explicitProjects = explicitProjectPaths ()
 
             // #192: set_project screens the pin up front, but a pin can be poisoned
             // AFTER a successful set_project — a branch switch that adds a global.json,
@@ -2242,8 +2365,8 @@ type internal FsAutoCompleteBridge
             // envelope. Nothing has been mutated yet, so the failure is state-neutral.
             //
             // The member projects belong in the candidate list too: `fsharp/workspaceLoad`
-            // hands FSAC the solution, so it loads every member, and a nested global.json
-            // under one of them kills the handshake exactly like a root one. Screening
+            // hands FSAC the resolved projects, and a nested global.json under one of
+            // them kills the handshake exactly like a root one. Screening
             // only workspaceRoot would leave that case reporting `disconnected` again.
             do!
                 Task.Run(fun () ->
@@ -2251,6 +2374,12 @@ type internal FsAutoCompleteBridge
                         [ workspaceRoot
                           yield! (runtimeProjectPath |> Option.map resolveWorkspaceFromProjectPath |> Option.toList)
                           yield! (runtimeLoadedProjects |> Seq.map resolveWorkspaceFromProjectPath) ])
+
+            // An FCS-only selection may retain missing members for coverage without
+            // having any project URI to send to FSAC on a later lazy start.
+            match runtimeProjectPath, explicitProjects with
+            | Some path, Some projects when Array.isEmpty projects -> invalidOp (noExistingFSharpProjectsMessage path)
+            | _ -> () // No explicit load, or there are project URIs to load.
 
             let generation = Interlocked.Increment(&nextSessionGeneration)
             // Capture before the FSAC process exists: a versionless publication from
@@ -2370,6 +2499,10 @@ type internal FsAutoCompleteBridge
 
                 jsonRpc.AddLocalRpcTarget(new WindowMessageTarget(), targetOptions) |> ignore
 
+                let analysisTarget = RenameAnalysisTarget()
+                jsonRpc.AddLocalRpcTarget(analysisTarget, targetOptions) |> ignore
+                renameAnalysis <- analysisTarget
+
                 jsonRpc.StartListening()
 
                 let rootUri = Uri(workspaceRoot).AbsoluteUri
@@ -2381,7 +2514,7 @@ type internal FsAutoCompleteBridge
                           "rootUri", jstr rootUri
                           "trace", jstr "off"
                           "clientInfo", jobj [ "name", jstr "fsmcp-fsharp"; "version", jstr "0.1.0" ]
-                          "initializationOptions", jobj [ "AutomaticWorkspaceInit", jbool (useAutomaticWorkspaceInit ()) ]
+                          "initializationOptions", jobj [ "AutomaticWorkspaceInit", jbool explicitProjects.IsNone ]
                           "workspaceFolders",
                           JsonArray(jobj [ "uri", jstr rootUri; "name", jstr workspaceName ] :> JsonNode) :> JsonNode
                           "capabilities",
@@ -2423,10 +2556,12 @@ type internal FsAutoCompleteBridge
                 let! _ = invokeWithTimeout jsonRpc "initialize" initializeParams startupTimeout
                 do! notifyWithTimeout jsonRpc "initialized" (JsonObject()) startupTimeout
 
-                match explicitWorkspacePath () with
-                | Some workspacePath ->
-                    let document = jobj [ "uri", jstr (toFileUri workspacePath) ] :> JsonNode
-                    let documents = JsonArray(document)
+                match explicitProjects with
+                | Some projects ->
+                    let documents =
+                        projects
+                        |> Array.map (fun path -> jobj [ "uri", jstr (toFileUri path) ] :> JsonNode)
+                        |> JsonArray
 
                     let workspaceLoadParams =
                         jobj
@@ -2444,6 +2579,7 @@ type internal FsAutoCompleteBridge
 
                 jsonRpc.Completion.ContinueWith(
                     (fun (completed: Task) ->
+                        analysisTarget.Disconnect()
                         if Volatile.Read(&activeSessionGeneration) = generation then
                             workspaceReady <- false
 
@@ -2496,7 +2632,9 @@ type internal FsAutoCompleteBridge
             | None -> return! this.StartLspUnsafe()
         }
 
-    member private this.SyncDocument(jsonRpc: JsonRpc, path: string, providedText: string option) : Task<string> =
+    member private this.SyncDocument
+        (jsonRpc: JsonRpc, path: string, providedText: string option, ?onVersion: (string * int -> unit))
+        : Task<string> =
         task {
             let fullPath = Path.GetFullPath(path)
             let uri = toFileUri fullPath
@@ -2542,6 +2680,8 @@ type internal FsAutoCompleteBridge
                 if generation > 0L && requiresDiagnosticTaint then
                     diagnosticContentTransitionTaints[fileKey] <- generation)
 
+            onVersion |> Option.iter (fun arm -> arm (fileKey, version))
+
             if not opened then
                 let didChangeParams =
                     jobj
@@ -2564,10 +2704,26 @@ type internal FsAutoCompleteBridge
                 return uri
         }
 
+    member private this.RenameDocumentUnsafe(jsonRpc, path, providedText, mkParams) =
+        task {
+            let analysis = renameAnalysis
+            let mutable ready = None
+            let arm key = ready <- Some(analysis.Expect(key))
+
+            try
+                let! uri = this.SyncDocument(jsonRpc, path, providedText, onVersion = arm)
+                let signal = ready |> Option.defaultWith (fun () -> invalidOp "Rename version not registered.")
+                let! remaining = analysis.WaitForAnalysis(signal, requestTimeout)
+                return! this.InvokeLiveUnsafe(jsonRpc, "textDocument/rename", mkParams uri, remaining)
+            finally
+                analysis.Clear()
+        }
+
     // Keep sync + invoke in one critical section so set_project cannot dispose the
     // captured JsonRpc while a request is in flight.
     member private this.WithDocument
-        (path: string, providedText: string option, methodName: string, mkParams: string -> JsonObject)
+        (path: string, providedText: string option, methodName: string, mkParams: string -> JsonObject,
+         ?preview: bool)
         : Task<JsonNode> =
         task {
             do! gate.WaitAsync()
@@ -2581,9 +2737,19 @@ type internal FsAutoCompleteBridge
                     if not workspaceReady then
                         return this.NotReadyResponse()
                     else
-                        let! uri = this.SyncDocument(jsonRpc, path, providedText)
-                        let parameters = mkParams uri
-                        let! response = this.InvokeLiveUnsafe(jsonRpc, methodName, parameters)
+                        // didChange is only a notification: FSAC may still return edits for
+                        // the previous buffer. Never expose those as a successful rename.
+                        let! response =
+                            if methodName = "textDocument/rename" then
+                                let text =
+                                    if defaultArg preview false then previewSourceText path providedText
+                                    else providedText
+                                this.RenameDocumentUnsafe(jsonRpc, path, text, mkParams)
+                            else
+                                task {
+                                    let! uri = this.SyncDocument(jsonRpc, path, providedText)
+                                    return! this.InvokeLiveUnsafe(jsonRpc, methodName, mkParams uri)
+                                }
 
                         return
                             this.WithContextMetadata(jobj [ "status", jstr "ok"; "result", response ] :> JsonNode)
@@ -3412,26 +3578,21 @@ type internal FsAutoCompleteBridge
             let originatingUri = toFileUri args.path
 
             let uriToPath (uri: string) =
-                try
-                    Uri(uri).LocalPath
-                with _ ->
-                    uri
+                DiagnosticIdentity.tryCanonicalFileKeyFromUri uri |> Option.defaultValue uri
 
             let tryReadLines (uri: string) =
                 try
-                    let path = uriToPath uri
-
-                    if File.Exists path then
+                    match DiagnosticIdentity.tryCanonicalFileKeyFromUri uri with
+                    | Some path when File.Exists path ->
                         Some(RenamePreviewShape.splitLines (File.ReadAllText path))
-                    else
-                        None
+                    | _ -> None
                 with _ ->
                     None
 
             // Originating file: honour the unsaved buffer when provided so the
             // preview reflects what FSAC actually saw. Other files: read from disk.
             let lookupLines (uri: string) =
-                if String.Equals(uri, originatingUri, StringComparison.OrdinalIgnoreCase) then
+                if uri = originatingUri then
                     match args.text with
                     | Some t -> Some(RenamePreviewShape.splitLines t)
                     | None -> tryReadLines uri
@@ -3471,7 +3632,7 @@ type internal FsAutoCompleteBridge
                   Line = args.line
                   Character = args.character
                   LookupLines = lookupLines
-                  ResolveProject = uriToPath >> owningProjectFile
+                  ResolveProject = DiagnosticIdentity.tryCanonicalFileKeyFromUri >> Option.bind owningProjectFile
                   UriToDisplay = uriToPath }
 
             try
@@ -3480,11 +3641,12 @@ type internal FsAutoCompleteBridge
                         args.path,
                         args.text,
                         "textDocument/rename",
-                        fun uri ->
+                        (fun uri ->
                             jobj
                                 [ "textDocument", jobj [ "uri", jstr uri ]
                                   "position", jobj [ "line", jint args.line; "character", jint args.character ]
-                                  "newName", jstr args.newName ]
+                                  "newName", jstr args.newName ]),
+                        preview = true
                     )
 
                 // WithDocument wraps the WorkspaceEdit as { status: "ok"; result }, or

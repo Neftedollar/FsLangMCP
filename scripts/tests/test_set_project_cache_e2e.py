@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.tests.test_sdk_pin_preflight_e2e import StdioClient, locate_server_dll
+from scripts.tests.test_sdk_pin_preflight_e2e import GLOBAL_JSON, StdioClient, locate_server_dll
 
 
 @unittest.skipUnless(shutil.which("dotnet"), "dotnet is not on PATH")
@@ -61,6 +61,10 @@ class SetProjectCacheEndToEnd(unittest.TestCase):
         # These existing retention tests still assert cold misses. The dedicated
         # warm-up test below exercises the default independently.
         with patch.dict(os.environ):
+            # A zero-hit find can start FSAC; a live session then correctly
+            # requires a restart on context switches. This fixture tests FCS-only
+            # cache retention and must not discover the host's installed FSAC.
+            os.environ["FSAC_COMMAND"] = str(self.root / "absent-fsautocomplete")
             if warmup:
                 os.environ.pop("FSLANGMCP_SEMANTIC_WARMUP", None)
             else:
@@ -106,6 +110,155 @@ class SetProjectCacheEndToEnd(unittest.TestCase):
         after = path.stat()
         self.assertEqual((initial.st_size, initial.st_mtime_ns), (after.st_size, after.st_mtime_ns))
 
+    def test_trusted_file_check_never_certifies_a_failed_discovered_project_as_a_script(self):
+        # A real project evaluation fails before the check. Script inference
+        # cannot know the project's defines, references, or compile order.
+        original = self.app.read_text(encoding="utf-8")
+        self.app.write_text("<Project><ItemGroup>", encoding="utf-8")
+        for args in ({"scope": "file"}, {"scope": "auto", "compact": True},
+                     {"scope": "file", "projectPath": str(self.app)}):
+            with self.subTest(args=args):
+                payload, _ = self.call("check", {"path": str(self.a_source), "speed": "trusted", **args})
+                self.assertEqual("unknown", payload["verdict"], payload)
+                self.assertFalse(payload["analyzed"])
+                self.assertFalse(payload["groundTruth"])
+                self.assertEqual("project_failure", payload["blockingReason"]["errorKind"])
+                self.assertEqual([], payload["diagnostics"])
+
+        # No negative cache or restart is needed after the project is repaired.
+        self.app.write_text(original, encoding="utf-8")
+        checked, _ = self.call("check", {"scope": "file", "path": str(self.a_source)})
+        self.assertEqual("clean", checked["verdict"], checked)
+        self.assertEqual("ionide-proj-info", checked["optionsSource"])
+        self.assertTrue(checked["groundTruth"])
+
+    def test_trusted_standalone_file_uses_sdk_references_even_on_first_check(self):
+        # No parent .fsproj, set_project, or warmed compiler state. A startup
+        # reference error must not turn valid code into a project diagnostic.
+        path = self.alt_root / "Standalone.fs"
+        args = {"scope": "file", "path": str(path), "speed": "trusted"}
+        path.write_text("module Standalone\nlet answer = 42\n", encoding="utf-8")
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                reply, _ = self.call("check", args)
+                self.assertEqual("scriptInference", reply["optionsSource"], reply)
+                self.assertTrue(reply["groundTruth"])
+                self.assertEqual("clean", reply["verdict"], reply)
+                self.assertEqual([], reply["diagnostics"])
+
+        path.write_text('module Standalone\nlet answer : int = "bad"\n', encoding="utf-8")
+        failed, _ = self.call("check", args)
+        self.assertEqual("errors", failed["verdict"], failed)
+        self.assertTrue(any(d["errorNumber"] == 1 and Path(d["file"]).name == path.name
+                            for d in failed["diagnostics"]), failed)
+
+    def test_trusted_standalone_file_rechecks_sdk_selection_after_cache_hits(self):
+        path = self.alt_root / "Standalone.fs"
+        path.write_text("module Standalone\nlet answer : int = List.sum [41; 1]\n", encoding="utf-8")
+        args = {"scope": "file", "path": str(path), "speed": "trusted"}
+        first, _ = self.call("check", args)
+        self.assertEqual("clean", first["verdict"], first)
+
+        pin = self.alt_root / "global.json"
+        for policy in ("disable", "latestPatch"):
+            with self.subTest(policy=policy):
+                pin.write_text(GLOBAL_JSON.replace("disable", policy), encoding="utf-8")
+                blocked, _ = self.call("check", args)
+                self.assertEqual("unknown", blocked["verdict"], blocked)
+                self.assertFalse(blocked["groundTruth"])
+                self.assertFalse(blocked["analyzed"])
+                expected = "sdk_not_found" if policy == "disable" else "project_failure"
+                self.assertEqual(expected, blocked["blockingReason"]["errorKind"], blocked)
+        pin.unlink()
+        recovered, _ = self.call("check", args)
+        self.assertEqual("clean", recovered["verdict"], recovered)
+
+    def partial_solution(self):
+        solution = self.root / "Partial.slnx"
+        solution.write_text(
+            '<Solution><Project Path="Dep/Dep.fsproj" />'
+            '<Project Path="MissingConsumer.fsproj" /></Solution>', encoding="utf-8",
+        )
+        return solution
+
+    def test_find_pages_match_complete_result_and_edit_requires_restart(self):
+        original = self.dep_source.read_text(encoding="utf-8")
+        self.dep_source.write_text(
+            original + "let first = OldName + 1\nlet second = OldName + 2\n",
+            encoding="utf-8",
+        )
+        args = {
+            "projectPath": str(self.dep), "scope": "project", "query": "OldName",
+            "kind": "symbol", "exact": True, "includeDeclaration": True,
+            "contextLines": 0,
+        }
+
+        complete, _ = self.call("find", {**args, "maxResults": 20})
+        self.assertIs(complete["coverage"]["complete"], True)
+        self.assertIs(complete["resolution"]["complete"], True)
+        self.assertIs(complete["resultSetComplete"], True)
+        self.assertIs(complete["truncated"], False)
+        self.assertIsNone(complete["nextCursor"])
+        self.assertEqual(3, complete["totalEstimate"]["sites"])
+        self.assertEqual(3, len(complete["sites"]))
+        self.assertTrue(all(Path(row["file"]) == self.dep_source for row in complete["sites"]))
+
+        paged = {**args, "maxResults": 1}
+        cursor = None
+        first_cursor = None
+        rows = []
+        # Fixed fixture size bounds the traversal: an extra or cyclic cursor fails.
+        for offset in range(3):
+            request = {**paged, "cursor": cursor} if cursor is not None else paged
+            page, _ = self.call("find", request)
+            self.assertIs(page["coverage"]["complete"], True)
+            self.assertIs(page["resolution"]["complete"], False)
+            self.assertIs(page["resultSetComplete"], False)
+            self.assertEqual(offset, page["pageOffset"])
+            self.assertEqual(3, page["totalEstimate"]["sites"])
+            self.assertEqual(1, len(page["sites"]))
+            rows.extend(page["sites"])
+            cursor = page["nextCursor"]
+            self.assertIs(page["truncated"], offset < 2)
+            if offset < 2:
+                self.assertIsInstance(cursor, str)
+                self.assertTrue(cursor)
+                if offset == 0:
+                    first_cursor = cursor
+            else:
+                self.assertIsNone(cursor)
+        self.assertEqual(complete["sites"], rows)
+
+        with self.dep_source.open("a", encoding="utf-8") as source:
+            source.write("let third = OldName + 3\n")
+        stale, _ = self.call("find", {**paged, "cursor": first_cursor}, expected="invalid_cursor")
+        self.assertEqual("cursor_stale", stale["errorKind"])
+        self.assertIs(stale["paginationRestartRequired"], True)
+        self.assertIs(stale["retrySameCursor"], False)
+        self.assertIsNone(stale["nextCursor"])
+        self.assertEqual([], stale["sites"])
+
+        restarted, _ = self.call("find", paged)
+        self.assertEqual(0, restarted["pageOffset"])
+        self.assertEqual(4, restarted["totalEstimate"]["sites"])
+        self.assertEqual(1, len(restarted["sites"]))
+        self.assertTrue(restarted["nextCursor"])
+
+    def test_find_partial_preserves_known_site_without_claiming_completeness(self):
+        result, _ = self.call("find", {
+            "projectPath": str(self.partial_solution()), "scope": "workspace",
+            "query": "OldName", "kind": "definition", "exact": True,
+        }, expected="partial")
+        self.assertIs(result["coverage"]["complete"], False)
+        self.assertIs(result["resolution"]["complete"], False)
+        self.assertIs(result["resultSetComplete"], False)
+        self.assertEqual(2, result["projectsRequested"])
+        self.assertEqual(1, result["projectsAnalyzed"])
+        self.assertEqual(1, result["projectsMissing"])
+        site, = result["sites"]
+        self.assertEqual(self.dep_source, Path(site["file"]))
+        self.assertEqual("definition", site["kind"])
+
     def test_dead_code_complete_and_empty_is_a_clean_scan(self):
         payload, _ = self.call("fcs_dead_code", {"projectPath": str(self.app)})
         self.assertTrue(payload["complete"])
@@ -133,12 +286,7 @@ class SetProjectCacheEndToEnd(unittest.TestCase):
 
     def test_dead_code_partial_scan_preserves_provisional_candidates(self):
         missing = self.root / "MissingConsumer.fsproj"
-        solution = self.root / "Partial.slnx"
-        solution.write_text(
-            '<Solution><Project Path="Dep/Dep.fsproj" />'
-            '<Project Path="MissingConsumer.fsproj" /></Solution>', encoding="utf-8",
-        )
-        args = {"projectPath": str(solution), "includePublic": True}
+        args = {"projectPath": str(self.partial_solution()), "includePublic": True}
         payload, _ = self.call("fcs_dead_code", args, expected="partial")
         self.assertFalse(payload["complete"])
         self.assertEqual(2, payload["projectsRequested"])
@@ -183,6 +331,32 @@ class SetProjectCacheEndToEnd(unittest.TestCase):
         self.assert_uses(changed, misses=1)
         self.assertEqual(1, changed["returnedSiteCount"])
         self.assertGreater(changed["projectDiagnosticsTotalCount"], 0)
+
+    def test_ancestor_import_appearance_and_removal_change_warm_selection(self):
+        # Only a parent of Dep/ changes. Neither the project directory listing
+        # nor source timestamps can invalidate its cached project options.
+        self.dep_source.write_text(
+            "module Dependency\n#if ADDED_DEFINE\nlet FromProps = 1\n#else\nlet Original = 2\n#endif\n",
+            encoding="utf-8",
+        )
+        props = self.root / "Directory.Build.props"
+
+        def assert_selected(name, line):
+            self.select(self.dep, self.root)
+            found, _ = self.find(name)
+            site, = found["sites"]
+            self.assertEqual(line, site["range"]["startLine"])
+            self.assertEqual(self.dep_source, Path(site["file"]))
+
+        assert_selected("Original", 5)
+        assert_selected("Original", 5)
+        props.write_text(
+            "<Project><PropertyGroup><DefineConstants>ADDED_DEFINE</DefineConstants>"
+            "</PropertyGroup></Project>", encoding="utf-8",
+        )
+        assert_selected("FromProps", 3)
+        props.unlink()
+        assert_selected("Original", 5)
 
     def test_same_effective_selection_keeps_hits_but_never_stale_source_or_project(self):
         _, setup_ms = self.select(self.app, self.root)
