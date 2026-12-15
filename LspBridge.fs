@@ -10,6 +10,7 @@ open System.Threading
 open System.Threading.Tasks
 open FsLangMcp.Types
 open FsLangMcp.ProcessRunner
+open FsLangMcp.ProjectFiles
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.Json.Serialization
@@ -1721,16 +1722,20 @@ type internal FsAutoCompleteBridge
         fsacArgsOverride
         |> Option.defaultWith (fun () -> Environment.GetEnvironmentVariable("FSAC_ARGS") |> Option.ofObj |> parseArgs)
 
-    let explicitWorkspacePath () =
-        runtimeProjectPath
-        |> Option.filter (fun path ->
-            let ext = Path.GetExtension(path)
+    let isSolutionPath (path: string) =
+        let ext = Path.GetExtension(path)
+        String.Equals(ext, ".sln", StringComparison.OrdinalIgnoreCase)
+        || String.Equals(ext, ".slnx", StringComparison.OrdinalIgnoreCase)
 
-            String.Equals(ext, ".fsproj", StringComparison.OrdinalIgnoreCase)
-            || String.Equals(ext, ".sln", StringComparison.OrdinalIgnoreCase)
-            || String.Equals(ext, ".slnx", StringComparison.OrdinalIgnoreCase))
+    let noExistingFSharpProjectsMessage path = $"Solution contains no existing F# project files: {path}"
 
-    let useAutomaticWorkspaceInit () = explicitWorkspacePath().IsNone
+    let explicitProjectPaths () =
+        match runtimeProjectPath with
+        // FSAC treats each workspaceLoad URI as an MSBuild project, not a solution.
+        | Some path when isSolutionPath path -> Some runtimeLoadedProjects
+        | Some path when String.Equals(Path.GetExtension(path), ".fsproj", StringComparison.OrdinalIgnoreCase) ->
+            Some [| path |]
+        | Some _ | None -> None // Let FSAC discover the workspace for a directory or no selection.
 
     let markWorkspaceReady generation () =
         if Volatile.Read(&activeSessionGeneration) = generation then
@@ -2003,10 +2008,19 @@ type internal FsAutoCompleteBridge
                         // process exists, and leave the active context untouched.
                         // Off the dispatch thread: the (cached, once-per-process) SDK
                         // enumeration spawns `dotnet --list-sdks`.
-                        // listProjects is pure solution-file parsing (no MSBuild), so it is
+                        // discoverProjects is pure solution-file parsing (no MSBuild), so it is
                         // safe to enumerate before the pre-flight; a nested global.json under
                         // one member project would kill FSAC just as effectively as the root.
-                        let loadedProjects = FsLangMcp.ProjectFiles.SolutionParsing.listProjects projectPath
+                        let discoveredProjects = SolutionParsing.discoverProjects projectPath
+
+                        let loadedProjects =
+                            discoveredProjects
+                            |> Array.filter SolutionParsing.isLoadable
+                            |> Array.map SolutionParsing.projectPath
+
+                        let isSolution = isSolutionPath projectPath
+                        let restartLsp = args.restartLsp |> Option.defaultValue true
+                        let noLspProjects = isSolution && Array.isEmpty loadedProjects
 
                         // FSAC calls Init.init with its *process working directory*, which
                         // StartLspUnsafe sets to the resolved workspace root — so the
@@ -2035,11 +2049,15 @@ type internal FsAutoCompleteBridge
                         match sdkVerdict with
                         | SdkPreflight.SdkNotFound(pin, installedSdks) ->
                             return SdkPreflight.toEnvelope pin installedSdks
+                        // A no-restart call may still select declared-but-missing
+                        // projects for FCS coverage, without claiming FSAC loaded them.
+                        | SdkPreflight.Proceed when noLspProjects && (restartLsp || Array.isEmpty discoveredProjects) ->
+                            return
+                                jobj
+                                    [ "status", jstr "invalid_args"
+                                      "message", jstr (noExistingFSharpProjectsMessage projectPath) ]
+                                :> JsonNode
                         | SdkPreflight.Proceed ->
-
-                        let isSolution =
-                            projectPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase)
-                            || projectPath.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase)
 
                         let requestedWorkspace =
                             args.workspacePath
@@ -2056,7 +2074,6 @@ type internal FsAutoCompleteBridge
                                     resolveWorkspaceFromProjectPath projectPath)
 
                         let! evaluatedSourceFiles = resolveEvaluatedSourceFiles loadedProjects
-                        let restartLsp = args.restartLsp |> Option.defaultValue true
                         let mutable lspWasRunning = false
                         let mutable restartRequired = false
 
@@ -2230,6 +2247,7 @@ type internal FsAutoCompleteBridge
             let command = fsacCommand ()
             let args = fsacArgs ()
             let workspaceRoot = getWorkspaceRoot ()
+            let explicitProjects = explicitProjectPaths ()
 
             // #192: set_project screens the pin up front, but a pin can be poisoned
             // AFTER a successful set_project — a branch switch that adds a global.json,
@@ -2242,8 +2260,8 @@ type internal FsAutoCompleteBridge
             // envelope. Nothing has been mutated yet, so the failure is state-neutral.
             //
             // The member projects belong in the candidate list too: `fsharp/workspaceLoad`
-            // hands FSAC the solution, so it loads every member, and a nested global.json
-            // under one of them kills the handshake exactly like a root one. Screening
+            // hands FSAC the resolved projects, and a nested global.json under one of
+            // them kills the handshake exactly like a root one. Screening
             // only workspaceRoot would leave that case reporting `disconnected` again.
             do!
                 Task.Run(fun () ->
@@ -2251,6 +2269,12 @@ type internal FsAutoCompleteBridge
                         [ workspaceRoot
                           yield! (runtimeProjectPath |> Option.map resolveWorkspaceFromProjectPath |> Option.toList)
                           yield! (runtimeLoadedProjects |> Seq.map resolveWorkspaceFromProjectPath) ])
+
+            // An FCS-only selection may retain missing members for coverage without
+            // having any project URI to send to FSAC on a later lazy start.
+            match runtimeProjectPath, explicitProjects with
+            | Some path, Some projects when Array.isEmpty projects -> invalidOp (noExistingFSharpProjectsMessage path)
+            | _ -> () // No explicit load, or there are project URIs to load.
 
             let generation = Interlocked.Increment(&nextSessionGeneration)
             // Capture before the FSAC process exists: a versionless publication from
@@ -2381,7 +2405,7 @@ type internal FsAutoCompleteBridge
                           "rootUri", jstr rootUri
                           "trace", jstr "off"
                           "clientInfo", jobj [ "name", jstr "fsmcp-fsharp"; "version", jstr "0.1.0" ]
-                          "initializationOptions", jobj [ "AutomaticWorkspaceInit", jbool (useAutomaticWorkspaceInit ()) ]
+                          "initializationOptions", jobj [ "AutomaticWorkspaceInit", jbool explicitProjects.IsNone ]
                           "workspaceFolders",
                           JsonArray(jobj [ "uri", jstr rootUri; "name", jstr workspaceName ] :> JsonNode) :> JsonNode
                           "capabilities",
@@ -2423,10 +2447,12 @@ type internal FsAutoCompleteBridge
                 let! _ = invokeWithTimeout jsonRpc "initialize" initializeParams startupTimeout
                 do! notifyWithTimeout jsonRpc "initialized" (JsonObject()) startupTimeout
 
-                match explicitWorkspacePath () with
-                | Some workspacePath ->
-                    let document = jobj [ "uri", jstr (toFileUri workspacePath) ] :> JsonNode
-                    let documents = JsonArray(document)
+                match explicitProjects with
+                | Some projects ->
+                    let documents =
+                        projects
+                        |> Array.map (fun path -> jobj [ "uri", jstr (toFileUri path) ] :> JsonNode)
+                        |> JsonArray
 
                     let workspaceLoadParams =
                         jobj
