@@ -659,6 +659,19 @@ on the affected `perProject` row. Fast workspace expectation failures may expose
 untyped unavailable FSAC snapshot remain separately classified as `timeout`, `cancelled`,
 `fcs_worker_busy`, `project_failure`, and `fsac_unavailable`.
 
+For a trusted file check, a discovered `.fsproj` that fails to load is not the
+same as an unowned file. Expect `unknown`, `analyzed=false`, and `groundTruth=false`
+instead of diagnostics inferred from a script. If the reason mentions
+`ResolvePackageAssets`, check which SDK the server selects from the project directory.
+Use that SDK to run `dotnet restore` on the project or solution, then retry. Mixing
+SDKs can leave incompatible NuGet assets even after a successful Release build.
+
+With no project to discover, standalone `.fs` files still use `scriptInference`
+with .NET SDK references. A trusted check resolves the SDK from the file's
+directory on each call, including after `global.json` changes. An unsatisfied
+exact pin reports `sdk_not_found`; other SDK resolution failures report
+`project_failure`. This cannot infer a project's private references or defines.
+
 | `speed` | Behaviour |
 |---------|-----------|
 | `trusted` (default) | Runs a FRESH FCS check; the verdict reflects the current source on disk |

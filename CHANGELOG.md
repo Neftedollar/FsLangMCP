@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A trusted file `check` no longer certifies a script fallback when an automatically
+  discovered project fails to load. It returns `unknown` as for an explicit project.
+  A recognized NuGet asset-reader failure now suggests restoring with the same SDK.
+- Inferred options for standalone F# files use .NET SDK references, avoiding
+  spurious startup errors about `WebClient` and unresolved F# types on cold checks.
 - Workspace scan exclusions no longer drop project files merely because a checkout
   has a cache-named ancestor (such as `.codex`). In-workspace build/cache filters and
   conservative filtering of external links still apply.

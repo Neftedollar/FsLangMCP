@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.tests.test_sdk_pin_preflight_e2e import StdioClient, locate_server_dll
+from scripts.tests.test_sdk_pin_preflight_e2e import GLOBAL_JSON, StdioClient, locate_server_dll
 
 
 @unittest.skipUnless(shutil.which("dotnet"), "dotnet is not on PATH")
@@ -109,6 +109,69 @@ class SetProjectCacheEndToEnd(unittest.TestCase):
         os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns))
         after = path.stat()
         self.assertEqual((initial.st_size, initial.st_mtime_ns), (after.st_size, after.st_mtime_ns))
+
+    def test_trusted_file_check_never_certifies_a_failed_discovered_project_as_a_script(self):
+        # A real project evaluation fails before the check. Script inference
+        # cannot know the project's defines, references, or compile order.
+        original = self.app.read_text(encoding="utf-8")
+        self.app.write_text("<Project><ItemGroup>", encoding="utf-8")
+        for args in ({"scope": "file"}, {"scope": "auto", "compact": True},
+                     {"scope": "file", "projectPath": str(self.app)}):
+            with self.subTest(args=args):
+                payload, _ = self.call("check", {"path": str(self.a_source), "speed": "trusted", **args})
+                self.assertEqual("unknown", payload["verdict"], payload)
+                self.assertFalse(payload["analyzed"])
+                self.assertFalse(payload["groundTruth"])
+                self.assertEqual("project_failure", payload["blockingReason"]["errorKind"])
+                self.assertEqual([], payload["diagnostics"])
+
+        # No negative cache or restart is needed after the project is repaired.
+        self.app.write_text(original, encoding="utf-8")
+        checked, _ = self.call("check", {"scope": "file", "path": str(self.a_source)})
+        self.assertEqual("clean", checked["verdict"], checked)
+        self.assertEqual("ionide-proj-info", checked["optionsSource"])
+        self.assertTrue(checked["groundTruth"])
+
+    def test_trusted_standalone_file_uses_sdk_references_even_on_first_check(self):
+        # No parent .fsproj, set_project, or warmed compiler state. A startup
+        # reference error must not turn valid code into a project diagnostic.
+        path = self.alt_root / "Standalone.fs"
+        args = {"scope": "file", "path": str(path), "speed": "trusted"}
+        path.write_text("module Standalone\nlet answer = 42\n", encoding="utf-8")
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                reply, _ = self.call("check", args)
+                self.assertEqual("scriptInference", reply["optionsSource"], reply)
+                self.assertTrue(reply["groundTruth"])
+                self.assertEqual("clean", reply["verdict"], reply)
+                self.assertEqual([], reply["diagnostics"])
+
+        path.write_text('module Standalone\nlet answer : int = "bad"\n', encoding="utf-8")
+        failed, _ = self.call("check", args)
+        self.assertEqual("errors", failed["verdict"], failed)
+        self.assertTrue(any(d["errorNumber"] == 1 and Path(d["file"]).name == path.name
+                            for d in failed["diagnostics"]), failed)
+
+    def test_trusted_standalone_file_rechecks_sdk_selection_after_cache_hits(self):
+        path = self.alt_root / "Standalone.fs"
+        path.write_text("module Standalone\nlet answer : int = List.sum [41; 1]\n", encoding="utf-8")
+        args = {"scope": "file", "path": str(path), "speed": "trusted"}
+        first, _ = self.call("check", args)
+        self.assertEqual("clean", first["verdict"], first)
+
+        pin = self.alt_root / "global.json"
+        for policy in ("disable", "latestPatch"):
+            with self.subTest(policy=policy):
+                pin.write_text(GLOBAL_JSON.replace("disable", policy), encoding="utf-8")
+                blocked, _ = self.call("check", args)
+                self.assertEqual("unknown", blocked["verdict"], blocked)
+                self.assertFalse(blocked["groundTruth"])
+                self.assertFalse(blocked["analyzed"])
+                expected = "sdk_not_found" if policy == "disable" else "project_failure"
+                self.assertEqual(expected, blocked["blockingReason"]["errorKind"], blocked)
+        pin.unlink()
+        recovered, _ = self.call("check", args)
+        self.assertEqual("clean", recovered["verdict"], recovered)
 
     def test_dead_code_complete_and_empty_is_a_clean_scan(self):
         payload, _ = self.call("fcs_dead_code", {"projectPath": str(self.app)})

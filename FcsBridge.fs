@@ -5604,6 +5604,7 @@ type internal FcsBridge
                                 return Some(fcsOpts, fingerprint, snapshot)
                             | [] -> return None
                         with
+                        | :? ProjectEvaluation.PackageAssetsException as ex -> return raise ex
                         | :? TimeoutException as ex -> return raise ex
                         | :? OperationCanceledException as ex -> return raise ex
                         | ex ->
@@ -5756,12 +5757,14 @@ type internal FcsBridge
             text: string,
             projectPath: string option,
             projectOptions: string list option,
-            ?ensureCanContinue: unit -> unit
+            ?ensureCanContinue: unit -> unit,
+            ?trustedFileBudget: unit -> TimeSpan
         )
         : Task<FSharpProjectOptions * string> =
         task {
             let continuation = ensureCanContinue
             let ensureCanContinue = defaultArg continuation ignore
+            let trusted = trustedFileBudget.IsSome
 
             // This nested waiter represents the entire parent position worker, not
             // its first caller. Do not invent a new deadline or permanently-live
@@ -5817,13 +5820,16 @@ type internal FcsBridge
                     | ex ->
                         match requestedFsproj with
                         | Some _ -> return raise ex
+                        | None when trusted -> return raise ex
                         | None ->
                             // Fall back to script inference with honest labelling.
                             ensureCanContinue ()
                             let sourceText = SourceText.ofString text
 
                             ensureCanContinue ()
-                            let! scriptOptions, _ = checker.GetProjectOptionsFromScript(fullPath, sourceText) |> asTask
+                            let! scriptOptions, _ =
+                                checker.GetProjectOptionsFromScript(fullPath, sourceText, assumeDotNetFramework = false)
+                                |> asTask
                             ensureCanContinue ()
 
                             let discovered =
@@ -5836,14 +5842,44 @@ type internal FcsBridge
                     let scriptKey = $"script::%s{fullPath}"
                     let contentHash = scriptSourceHash text
 
+                    // The SDK policy can change without any edit to the file.
+                    // This is only the no-project path: a linked source must
+                    // keep using its owning project's SDK, not its own folder.
+                    if trusted then
+                        SdkPreflight.ensure [ Path.GetDirectoryName(fullPath) ]
+
                     match optionsCache.TryGet(scriptKey) with
-                    | Some cached when cached.ScriptSourceHash = Some contentHash ->
+                    | Some cached when not trusted && cached.ScriptSourceHash = Some contentHash ->
                         return cached.Options, cached.Source
                     | _ ->
                         let sourceText = SourceText.ofString text
                         ensureCanContinue ()
-                        let! scriptOptions, _ = checker.GetProjectOptionsFromScript(fullPath, sourceText) |> asTask
+                        let sdkUnavailable () =
+                            invalidOp "Could not resolve the .NET SDK for this file. Check global.json and run dotnet --version in the file's directory."
+                        let! sdkDirectory =
+                            task {
+                                match trustedFileBudget with
+                                | None -> return None
+                                | Some remaining ->
+                                    let ensureTime () =
+                                        if remaining () <= TimeSpan.Zero then
+                                            raise (TimeoutException())
+                                    ensureTime ()
+                                    let! directory = ScriptChecking.tryResolveSdkDirectory fullPath remaining ensureTime
+                                    if directory.IsNone then sdkUnavailable ()
+                                    return directory
+                            }
+                        // On .NET, FCS's default Framework references can leave even
+                        // FSharp.Core types unresolved (FS1108 on a cold check).
+                        let! scriptOptions, resolutionDiagnostics =
+                            checker.GetProjectOptionsFromScript(
+                                fullPath, sourceText, assumeDotNetFramework = false, ?sdkDirOverride = sdkDirectory
+                            )
+                            |> asTask
                         ensureCanContinue ()
+                        if trusted && (resolutionDiagnostics |> List.exists (fun d -> d.ErrorNumber = 3384)) then
+                            sdkUnavailable ()
+
                         optionsCache.Set(
                             scriptKey,
                             makeOptionsCacheEntry scriptOptions "scriptInference" None (Some contentHash) None
@@ -12890,8 +12926,10 @@ type internal FcsBridge
                             task {
                                 let source = File.ReadAllText(fullPath)
                                 let sourceText = SourceText.ofString source
+                                // Once we discover a project, script inference cannot
+                                // certify its references, defines or compile order.
                                 let! projectOptions, optionsSource =
-                                    this.ResolveProjectOptions(fullPath, source, args.projectPath, None)
+                                    this.ResolveProjectOptions(fullPath, source, args.projectPath, None, trustedFileBudget = remainingCheckBudget)
 
                                 let projectResultsKey = analysisSnapshotKey projectOptions
                                 projectResultsCache.TryRemove(projectResultsKey) |> ignore
@@ -13020,6 +13058,8 @@ type internal FcsBridge
                             try
                                 return! runTrustedFileCheck ()
                             with
+                            | SdkPreflight.SdkPinUnsatisfiable failure ->
+                                return blockedTrustedFile (CheckSdkNotFound failure)
                             | :? OperationCanceledException as cancelled ->
                                 return blockedTrustedFile (CheckCancelled cancelled.Message)
                             | :? TimeoutException ->
