@@ -4,9 +4,30 @@ All notable changes to **FsLangMCP** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
-(pre-1.0: minor bumps may include breaking surface changes; see release notes).
+(in 1.x, incompatible changes to documented inputs or results require a major release).
 
 ## [Unreleased]
+
+## [1.0.0] - 2026-12-15
+
+The first stable release keeps the 35 tools and input shapes from 0.21.0.
+Clients should tolerate new optional fields and check result completeness.
+
+### Known limitations
+
+- On an M1 Pro with macOS 26.6.2 and SDK 10.0.201, the first field `find` on
+  a 50,000-line F# project took 7.89–8.83 s in five fresh RC8 processes.
+  All five returned the expected sites but missed the 5 s target. The default
+  GC profile has not changed.
+- [#121](https://github.com/Neftedollar/FsLangMCP/issues/121): six sequential
+  and three concurrent direct stdio sessions passed. The original signed-in
+  Claude Code scenario on macOS has not been verified for this release.
+- No independent stability report on a non-trivial project was available
+  at the release decision.
+- [#199](https://github.com/Neftedollar/FsLangMCP/issues/199): one local
+  parallel test run returned no field sites instead of four. The original
+  cause is unknown. Check `resultSetComplete` before relying on the full
+  set of sites; `coverage.complete` alone only describes project analysis.
 
 ### Changed
 
@@ -1360,7 +1381,8 @@ Three LSP-readiness issues closed (#102, #103, #104); all response shapes additi
   above), so it has no link definition either — 0.15.0 compares from the
   last version that actually was tagged, 0.13.2.
 -->
-[Unreleased]: https://github.com/Neftedollar/FsLangMCP/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/Neftedollar/FsLangMCP/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.21.0...v1.0.0
 [0.21.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.18.0...v0.19.0
