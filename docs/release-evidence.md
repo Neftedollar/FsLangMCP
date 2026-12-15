@@ -87,7 +87,14 @@ covered separately from acknowledgement timeouts.
 
 ## Performance replay
 
-Run the performance harness on an idle host with the SDK available on `PATH`.
+For release acceptance use the idle reference host: Apple M1 Pro, macOS 26.6.2,
+and .NET SDK 10.0.201 on `PATH`. Record the chip and OS version separately
+(`sysctl -n machdep.cpu.brand_string` and `sw_vers -productVersion`); check
+both `warm.sdkVersion` and `cold.sdkVersion` in the report. A `passed` result
+checks the measured workloads and artifact metadata, not the reference host,
+its load, or the absence of runtime overrides. Other hosts are useful controls
+but cannot satisfy this gate.
+
 Use the DLL from the exact artifact being evaluated, with its sidecars and
 dependencies next to it. A build-tree DLL is useful for development controls;
 it is not evidence from running the installed package.
@@ -96,7 +103,7 @@ it is not evidence from running the installed package.
 python3 -m scripts.release_baselines --server /absolute/path/to/FsLangMcp.dll
 ```
 
-The script writes JSON to stdout and exits nonzero if any requirement fails or
+The script writes JSON to stdout and exits nonzero if a harness check fails or
 cannot be verified. `failed` means an observed result was wrong or over budget;
 `unavailable` means required evidence could not be collected. Both may occur in
 one run: keep the full output, including every attempted sample. The harness
