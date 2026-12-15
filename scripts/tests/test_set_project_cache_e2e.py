@@ -61,6 +61,10 @@ class SetProjectCacheEndToEnd(unittest.TestCase):
         # These existing retention tests still assert cold misses. The dedicated
         # warm-up test below exercises the default independently.
         with patch.dict(os.environ):
+            # A zero-hit find can start FSAC; a live session then correctly
+            # requires a restart on context switches. This fixture tests FCS-only
+            # cache retention and must not discover the host's installed FSAC.
+            os.environ["FSAC_COMMAND"] = str(self.root / "absent-fsautocomplete")
             if warmup:
                 os.environ.pop("FSLANGMCP_SEMANTIC_WARMUP", None)
             else:
