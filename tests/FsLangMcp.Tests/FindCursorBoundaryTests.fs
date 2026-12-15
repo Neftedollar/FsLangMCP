@@ -42,6 +42,12 @@ let private solution extension members =
                 $"Project(\"{{F2A71F9B-5D33-465A-A702-920D77279786}}\") = \"{name}\", \"{name}/{name}.fsproj\", \"{{00000000-0000-0000-0000-{index + 1:D12}}}\"\nEndProject")
         String.concat "\n" ([ "Microsoft Visual Studio Solution File, Format Version 12.00" ] @ entries @ [ "Global"; "EndGlobal" ])
 
+[<CollectionDefinition("FsLangMcp find cursor boundary deadline isolation", DisableParallelization = true)>]
+type FindCursorBoundaryDeadlineIsolationCollection() = class end
+
+// Keep the shared fixture's real response allowances out of contention with
+// unrelated FCS-heavy test collections.
+[<Collection("FsLangMcp find cursor boundary deadline isolation")>]
 type FindCursorBoundaryTests(fixture: FindCursorFixture) =
     interface IClassFixture<FindCursorFixture>
 
@@ -174,7 +180,20 @@ type FindCursorBoundaryTests(fixture: FindCursorFixture) =
                 findFinalResponseAfterMeasureOverride = onMeasure "after")
             let! result = bridge.FindWithinDeadline(next, deadline, CancellationToken.None, ignore, None)
             let expectedSteps = if expire && phase = "before" then "before" else "before,after"
-            Assert.Equal(expectedSteps, String.concat "," measured)
+            let actualSteps = String.concat "," measured
+            if actualSteps <> expectedSteps then
+                let field (key: string) =
+                    result[key]
+                    |> Option.ofObj
+                    |> Option.map (fun value -> value.ToJsonString())
+                    |> Option.defaultValue "<missing>"
+                let hookDetails =
+                    $"hooks actual=[{actualSteps}], expected=[{expectedSteps}]; signalCompleted={expired.Task.IsCompleted}; responseExpired={deadline.ResponseExpired}"
+                let rejectionDetails =
+                    $"""original rejection: expectedErrorKind={errorKind}; status={field "status"}; errorKind={field "errorKind"}; message={field "message"}"""
+                let timingDetails =
+                    $"""elapsedMs={field "elapsedMs"}; phaseTimingsMs={field "phaseTimingsMs"}; responseAllowanceMs={deadline.ResponseAllowanceMs}"""
+                Assert.True(false, $"{reason}/{phase} (expire={expire}): {hookDetails}; {rejectionDetails}; {timingDetails}")
             Assert.Equal(expire, expired.Task.IsCompleted)
             rejectedAt $"{reason}/{phase} (signal completed: {expire})"
                 (if expire then "cursor_validation_incomplete" else errorKind) (not expire) result
