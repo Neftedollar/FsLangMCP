@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Large solution searches keep the full compiler graph without transporting unused
+  MSBuild inventories from referenced projects. A genuine helper size limit now
+  reports a specific error instead of silently losing project settings (#379).
+- `find` counts one identifier where generic type and constructor references overlap,
+  including `inherit ResizeArray<int>()`. Symbol identities remain distinct (#380).
+- Clarified that `fcs_project_outline` filters entry names and signatures, not file paths (#100).
+
+### Tests and CI
+
+- Restore the `macos-latest` compatibility job after two independent hosted passes (#271).
+- Field-search regressions now distinguish incomplete responses from incorrect coordinates
+  and capture the response when either assertion fails (#199).
+
 ## [1.0.0] - 2026-12-15
 
 The first stable release keeps the 35 tools and input shapes from 0.21.0.

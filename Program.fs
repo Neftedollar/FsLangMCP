@@ -1044,7 +1044,7 @@ let private mainCore argv =
                 tool (
                     TypedToolDiagnostics.define<FcsProjectOutlineArgs>
                         "fcs_project_outline"
-                        "Whole-project structural overview over filtered compile files. Default timeoutMs=60000 covers queue admission, project evaluation, and file scans. Read status plus coverage before treating absence as exhaustive; incomplete filtered discovery emits no continuation cursor. Skips generated/build artifacts. Prefer find for symbol sites and fcs_file_outline for one file."
+                        "Whole-project structural overview over filtered compile files. filter and nameContains match names or signatures, not paths. Use fcs_file_outline(path) for one file and find for symbol sites. Default timeoutMs=60000 covers queue admission, project evaluation, and file scans. Read status plus coverage before treating absence as exhaustive; incomplete filtered discovery emits no continuation cursor. Skips generated/build artifacts."
                         (fun args (ct: CancellationToken) ->
                             let args =
                                 { args with projectPath = args.projectPath |> Option.orElse bridge.CurrentProjectPath }

@@ -34,6 +34,11 @@ own message.
 The LSP layer (fsautocomplete) hasn't finished its initial workspace scan yet. For
 medium projects this can take 5–30 seconds.
 
+`set_project` with `status="ok"` confirms selection, not a finished semantic
+warm-up. If a trusted `check` is `unknown` because project evaluation is busy,
+let the outstanding evaluation finish and retry the query. An incomplete `find`
+with zero sites is not proof of absence. LSP readiness is reported separately.
+
 **Remediation:**
 
 1. Wait a few seconds and retry.
@@ -256,7 +261,11 @@ out does not cancel work needed by another caller. Once no callers need that fli
 the helper process tree is terminated and drained before its slot is released.
 The private versioned JSON protocol transports evaluated data, not executable FCS
 delegates, and rejects responses exceeding 16 Mi UTF-16 code units rather than using
-partial settings. Such a failure is not a clean type-check verdict.
+partial settings. Only the root needs full MSBuild item and property inventories;
+the helper keeps the compiler inputs and reference graph for every project.
+If the 16 Mi-character limit is still exceeded, inspect oversized properties and
+item metadata in the root project and its imports. Increasing a timeout cannot
+fix a size failure. Such a failure is not a clean type-check verdict.
 
 If trusted `check` is `clean` but a Release build fails, first compare build profiles rather than
 assuming stale FCS state. `clean` covers the current FCS/check profile; optimized Release
