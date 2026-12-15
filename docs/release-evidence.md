@@ -14,7 +14,7 @@ environment, and assertions that were exercised.
 | Three-release name stability | **Met for names.** Checksum-verified [0.19.0](https://github.com/Neftedollar/FsLangMCP/releases/tag/v0.19.0), [0.20.0](https://github.com/Neftedollar/FsLangMCP/releases/tag/v0.20.0), and [0.21.0](https://github.com/Neftedollar/FsLangMCP/releases/tag/v0.21.0) each advertised the same 35 names over stdio. Only optional `check.compact` and `check.maxDiagnostics` were added (191 → 193 → 193 properties). This does not establish response compatibility. |
 | Input shape and help | [Schema tests](../scripts/tests/test_input_schema_e2e.py) compare complete wire schemas with the [0.21.0 fixture](../scripts/tests/input-schema-0.21.0.json) after removing property descriptions. Published 0.21.0 had 0 of 193 described properties; the working build has all 193. Record the byte cost on the exact candidate. |
 | Tool behavior and blocker triage | See [contract evidence](#tool-contract-evidence) and [issue triage](roadmap.md#issue-triage). Verify the corrected missing-source discriminator on the installed candidate. Evidence on supported paths does not close missing branches. |
-| Cursor/load reliability | `FindCursorIntegrationTests`, `FindCursorBoundaryTests` and `FindLinkedSourceTests` cover coherent traversal, stale restart, deadline behavior and linked sources. [#360](https://github.com/Neftedollar/FsLangMCP/pull/360) supplies a draft stdio traversal/partial probe; do not assume it is merged or that an earlier run covers the final package. [#199](https://github.com/Neftedollar/FsLangMCP/issues/199)'s [cursor](https://github.com/Neftedollar/FsLangMCP/actions/runs/45519373030/job/138887036472) and [linked-source](https://github.com/Neftedollar/FsLangMCP/actions/runs/45639056285/job/139292301699) failures are distinct. Guard coverage is not proof of the exact historic failures or hang causes. |
+| Cursor/load reliability | `FindCursorIntegrationTests`, `FindCursorBoundaryTests` and `FindLinkedSourceTests` cover coherent traversal, stale restart, deadline behavior and linked sources. [#360](https://github.com/Neftedollar/FsLangMCP/pull/360) added [stdio traversal and partial-result probes](../scripts/tests/test_set_project_cache_e2e.py); rerun them on the installed candidate. [#199](https://github.com/Neftedollar/FsLangMCP/issues/199)'s [cursor](https://github.com/Neftedollar/FsLangMCP/actions/runs/45519373030/job/138887036472) and [linked-source](https://github.com/Neftedollar/FsLangMCP/actions/runs/45639056285/job/139292301699) failures are distinct. Guard coverage is not proof of the exact historic failures or hang causes. |
 | Warm performance | Development control met the 2 s per-sample limit; idle-host candidate verification is unverified here. See [performance replay](#performance-replay). |
 | Cold performance | **Failed** in the development control: all five semantic lookups passed, but each exceeded 5 s. This was not an idle-host candidate run. |
 | Original-client binding and host coverage | **Unavailable**: no signed-in Claude Code replay here. Require the [nine-session replay](#claude-code-binding-replay-macos) and exact runtime/package identities. Other clients and direct stdio are not substitutes for this host check. |
@@ -24,6 +24,12 @@ environment, and assertions that were exercised.
 | Independent review and third-party use | Review the exact candidate revision independently. A third-party report of stable use on a non-toy project is **missing**; issue traffic, maintainers' smoke tests, and sample-project success are not substitutes. |
 
 ## Tool contract evidence
+
+Both the live matrix and the publish job invoke the package verifier with
+`--input-baseline scripts/tests/input-schema-0.21.0.json`. The installed tool
+must return the released input shapes and nonblank help for every direct
+property over `tools/list`. This catches missing XML help even when the DLL
+and all three reported versions are correct. It does not check every response.
 
 The rows match the 35 `tools/list` names from the working build. A direct
 stdio smoke called every registered tool on one restored library; it checked

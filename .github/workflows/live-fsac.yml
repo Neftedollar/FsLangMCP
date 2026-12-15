@@ -178,7 +178,11 @@ jobs:
           python scripts/verify-package-version.py `
             --package "$packagePath" `
             --expected-version "$version" `
+            --input-baseline scripts/tests/input-schema-0.21.0.json `
             --installed-tool "$installedTool"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed package verification failed."
+          }
 
           "FSLANGMCP_LIVE_SERVER=$installedTool" | Out-File `
             -FilePath $env:GITHUB_ENV `

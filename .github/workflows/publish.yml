@@ -169,6 +169,7 @@ jobs:
             --package "${PACKAGE_PATH}" \
             --expected-version "${VERSION}" \
             --installed-tool "${INSTALLED_TOOL}" \
+            --input-baseline scripts/tests/input-schema-0.21.0.json \
             --write-sha256 "nupkgs/${CHECKSUM_NAME}"
 
           PACKAGE_SHA256="$(cut -d ' ' -f 1 "nupkgs/${CHECKSUM_NAME}")"
