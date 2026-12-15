@@ -21,7 +21,10 @@ let private args project query : FindArgs =
 let private number (node: JsonNode) (key: string) = node[key].GetValue<int>()
 let private text (node: JsonNode) (key: string) = node[key].GetValue<string>()
 
-type InventoryIntegration(fixture: FindFixture) =
+// The oversized Unicode batch must reach the size guard before the real
+// response deadline. Keep competing integration fixtures out of that window.
+[<Collection("FsLangMcp find cursor boundary deadline isolation")>]
+type InventoryIntegration(fixture: FindFixture, output: Xunit.Abstractions.ITestOutputHelper) =
     interface IClassFixture<FindFixture>
 
     [<Fact>]
@@ -109,6 +112,8 @@ type InventoryIntegration(fixture: FindFixture) =
             let queries = Array.init 50 (fun index -> $"Missing{index}" + String.replicate 2_000 "界")
             queries[0] <- "TraderRole"
             let! result = bridge.Find(args fixture.DomainFsproj queries[0], inventoryQueries = queries)
+            if isNull result["errorKind"] || text result "errorKind" <> "find_inventory_response_budget" then
+                output.WriteLine(result.ToJsonString())
             Assert.Equal("find_inventory_response_budget", text result "errorKind")
             Assert.False(result["countsReturned"].GetValue<bool>())
             Assert.False(result["resultSetComplete"].GetValue<bool>())

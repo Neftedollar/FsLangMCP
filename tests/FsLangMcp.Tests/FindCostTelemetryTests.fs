@@ -96,7 +96,10 @@ let ``early return envelopes always contain the complete fixed telemetry shape``
         Assert.Equal("not_observed", state (response["cacheState"]["projectUses"]) "state")
     }
 
-type FindCostTelemetryTests(fixture: FindFixture) =
+// This fixture deliberately spends part of the real response allowance in
+// Task.Delay. Avoid competing FCS builds while measuring the two phases.
+[<Collection("FsLangMcp find cursor boundary deadline isolation")>]
+type FindCostTelemetryTests(fixture: FindFixture, output: Xunit.Abstractions.ITestOutputHelper) =
     interface IClassFixture<FindFixture>
 
     [<Fact>]
@@ -182,6 +185,8 @@ type FindCostTelemetryTests(fixture: FindFixture) =
                     return FindFsacProbeResult.Available 0
                 })
 
+            if state response "status" <> "succeeded" then
+                output.WriteLine(response.ToJsonString())
             assertAccounting response
             Assert.Equal("succeeded", state response "status")
             Assert.True(number (response["phaseTimingsMs"]) "fsacFallback" >= 20)
