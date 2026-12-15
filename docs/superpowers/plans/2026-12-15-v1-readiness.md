@@ -184,6 +184,26 @@ installs, manifest execution, shell commands from project data, or new modes.
   configured. Keep trust and configuration requirements explicit. Run
   focused tests and commit separately.
 
+### Task 2c: Send FSAC the projects in a solution
+
+**Files:** `LspBridge.fs`, `tests/FsLangMcp.Tests/LspBridgeTests.fs`, optional
+isolated real-FSAC smoke under `scripts/`. **Interface:** existing workspace
+selection, lifecycle and readiness. No new tools, arguments or retries.
+
+- [ ] Demonstrate the supported FSAC 0.83.0 rejects .slnx and .sln as
+  individual MSBuild projects while set_project reports ready. Prove the
+  outgoing load lists F# project URIs (both current casing variants), not the
+  solution URI. Verify two projects, spaces, a single project and no selection.
+- [ ] Use the existing resolved project inventory for explicit .sln/.slnx;
+  do not narrow FCS, change the selected path/root, skip nested pin checks,
+  parse solutions again, or change standalone project or automatic discovery.
+  Cover startup, lazy start and restarts as applicable. Preserve existing error
+  envelopes, avoid advertising success for an empty explicit solution.
+- [ ] Confirm a real live fcs_rename_preview for Quickstart Order.describe
+  (zero-based 12:9) includes Domain and App with two edits and no writes;
+  show both formats. Verify focused regressions and commit. Do not infer that
+  workspace loading alone proves every project or file type-checks.
+
 ### Task 3: Repeatable performance and binding evidence
 
 **Files:** new `scripts/release_baselines.py`, `scripts/tests/test_release_baselines.py`,
