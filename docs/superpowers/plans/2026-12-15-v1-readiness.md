@@ -143,6 +143,26 @@ evidence, unchanged recovery and restart flags.
 - [ ] Fix only demonstrated defects. Repeat the filtered run and the two #360
   stdio cases. Commit isolated changes; keep inconclusive evidence explicit.
 
+### Task 2a: Respect linked source ownership in single-file tools
+
+**Files:** `Program.fs`, `FcsBridge.fs`, `scripts/tests/test_symbol_coordinates_e2e.py`,
+and `tests/FsLangMcp.Tests/FcsBridgeTests.fs` if necessary.
+**Interface:** current `fcs_symbol_at_word`, `fcs_file_outline`, and
+`fcs_signature_help`. No new arguments. Selected-project defaults must not
+override explicit input or silently assign unrelated files to another project.
+
+- [ ] Reuse the linked .fs fixture from 1d, with opposite conditional types.
+  Show wrong declaration lines and inferred types when selected context is
+  ignored in symbol and outline; test each tool on an unrelated project file
+  after selection as well as the linked file. Verify omitted word on the wire.
+- [ ] Share narrowly scoped selected-.fsproj fallback using actual evaluated
+  source membership for all three. When the current project is unrelated,
+  keep normal file discovery. Preserve explicit projectPath and nonempty
+  projectOptions, standalone scripts and solution behavior. Do not swallow
+  cancellation, hide explicit failures or assume XML covers evaluated items.
+- [ ] Verify selected vs explicit answers, linked and unrelated files, scripts,
+  raw options, and focused tests. Keep unrelated tool paths intact and commit.
+
 ### Task 2b: Correct live analyzer detection and reporting
 
 **Files:** `AnalyzerDiagnostics.fs`, analyzer orchestration in `FcsBridge.fs`,
