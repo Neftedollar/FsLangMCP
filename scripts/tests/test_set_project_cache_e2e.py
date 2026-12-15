@@ -251,6 +251,32 @@ class SetProjectCacheEndToEnd(unittest.TestCase):
         self.assertEqual(1, changed["returnedSiteCount"])
         self.assertGreater(changed["projectDiagnosticsTotalCount"], 0)
 
+    def test_ancestor_import_appearance_and_removal_change_warm_selection(self):
+        # Only a parent of Dep/ changes. Neither the project directory listing
+        # nor source timestamps can invalidate its cached project options.
+        self.dep_source.write_text(
+            "module Dependency\n#if ADDED_DEFINE\nlet FromProps = 1\n#else\nlet Original = 2\n#endif\n",
+            encoding="utf-8",
+        )
+        props = self.root / "Directory.Build.props"
+
+        def assert_selected(name, line):
+            self.select(self.dep, self.root)
+            found, _ = self.find(name)
+            site, = found["sites"]
+            self.assertEqual(line, site["range"]["startLine"])
+            self.assertEqual(self.dep_source, Path(site["file"]))
+
+        assert_selected("Original", 5)
+        assert_selected("Original", 5)
+        props.write_text(
+            "<Project><PropertyGroup><DefineConstants>ADDED_DEFINE</DefineConstants>"
+            "</PropertyGroup></Project>", encoding="utf-8",
+        )
+        assert_selected("FromProps", 3)
+        props.unlink()
+        assert_selected("Original", 5)
+
     def test_same_effective_selection_keeps_hits_but_never_stale_source_or_project(self):
         _, setup_ms = self.select(self.app, self.root)
         cold, cold_ms = self.find("Original")

@@ -5264,21 +5264,16 @@ type internal FcsBridge
         |> Convert.ToHexString
 
     let missingInputIsReliable (path: string) =
-        let parent = Path.GetDirectoryName path
-
-        if String.IsNullOrWhiteSpace parent then
-            true
-        else
-            try
-                // FileInfo/DirectoryInfo.Exists intentionally collapse access errors
-                // into false. Probe the parent so an unreadable input is not cached as
-                // a stable "missing" sentinel.
-                Directory.EnumerateFileSystemEntries(parent, Path.GetFileName path, SearchOption.TopDirectoryOnly)
-                |> Seq.isEmpty
-            with
-            | :? DirectoryNotFoundException -> true
-            | :? FileNotFoundException -> true
-            | _ -> false
+        // Exists also returns false on access errors. Probe the exact path:
+        // enumerating every ancestor for each absent import is expensive in
+        // large workspaces and shared temp directories. Only absence is stable.
+        try
+            File.GetAttributes(path) |> ignore
+            false
+        with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> true
+        | _ -> false
 
     let captureProjectOptionsInputStamp kind path =
         try
