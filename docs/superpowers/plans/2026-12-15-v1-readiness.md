@@ -213,6 +213,33 @@ JSON containing five elapsed samples, median, maximum, correctness and cache evi
 - [ ] Test rejection of omitted/extra samples, wrong field positions, incomplete
   coverage, hot cache and one over-limit result, with passing controls at equality.
   Run `python3 -m unittest scripts.tests.test_release_baselines` first (red).
+- [ ] Match the reference fixture: generate ten independent net10.0 projects
+  P1…P10 with Values.fs definitions `P1.Values.sample` … `P10.Values.sample`.
+  Repeat `set_project` with restartLsp=false on the same .slnx, verify
+  projectOptions and all project identities. Default warm-up of eight projects
+  is partial by design. Prime all ten via untimed workspace definition lookup,
+  then prove ten exact files, ten project-options and project-uses hits, zero
+  misses and complete coverage before and after measured selections.
+- [ ] Cold: use ten net10.0 compile items M0.fs…M9.fs, 5,000 nonblank lines
+  each, same workload as controller reference in the task workspace. For each
+  sample start and initialize a fresh server, call only
+  `find(query="Workload6.Row", kind="field", field="Count", scope="project", projectPath=…, timeoutMs=90000)`
+  on that project before any warming. Require exact file, kind and 1-based
+  line/0-based columns for each of the three expected sites, complete coverage
+  and projectOptions/projectUses each one miss, no hits or incompletes.
+- [ ] For both: exclude fixture creation, restore/build and handshake from the
+  stdio wall times. Include the response. Require every one of five consecutive
+  samples (warm ≤2s, cold ≤5s, compare before rounding). Report all failures
+  and distinguish unavailable evidence. Do not implicitly change GC or other
+  runtime settings, don't make timing a CI test. Keep JSON readable on stdout
+  and signal failure with the exit code. Include the actual server version,
+  runtime, SDK and OS, distinguish custom runtime overrides explicitly.
+- [ ] Document Claude Code replay: macOS 6 fresh sequential subagents and 3
+  concurrent, verify distinct fsharp_runtime_status.process.pid and
+  fslangmcp_version.fslangmcpVersion, set_project with LSP/projectOptions and
+  semantic success. Never run Claude from this task; no signed-in client.
+  Direct stdio controls are supplemental, not equivalents. The controller
+  will run installed-package baselines, binding controls and all SDK gates.
 - [ ] Generate owned, restored 10-project and compiled 50k-line fixtures, derive
   site ranges from generation, exercise the real server as specified and reject
   invalid evidence. Repeat unit tests (green), then run the CLI on an idle host.
@@ -222,7 +249,9 @@ JSON containing five elapsed samples, median, maximum, correctness and cache evi
 
 ### Task 4: Documentation, local candidate and release report
 
-**Files:** `Program.fs` (routing description only), `docs/roadmap.md`, `docs/release-evidence.md`, `README.md`, `CHANGELOG.md`,
+**Files:** `Program.fs` (routing descriptions only), `Types.fs` (find.kind help),
+`scripts/tests/test_input_schema_e2e.py`, `docs/roadmap.md`, `docs/release-evidence.md`,
+`examples/README.md`, `docs/static/llms-full.txt`, `README.md`, `CHANGELOG.md`,
 `CONTRIBUTING.md`, `AGENT_INTEGRATION.md`, `docs/{architecture,getting-started,tools-reference,tools-detailed}.md`.
 **Interface:** one row per tool and release gate; distinguish missing and failed checks.
 
@@ -232,6 +261,21 @@ JSON containing five elapsed samples, median, maximum, correctness and cache evi
   Align the line-only private modifier preview in tool help and docs; document
   ignored compatibility arguments, the workspace-ancestor filtering fix and
   overload metadata correction. Add unreleased notes, not a publication date.
+- [ ] Clarify that `find.kind=symbol` includes references while preserving the
+  existing list of kinds. Pin in the input-schema test. Note optional word,
+  coordinates and omitted/negative occurrence, no invention of foreign paths,
+  project-listed unsaved/linked sources and recovery for unlisted paths.
+  Explain explicit, selected, solution and script contexts. `fcs_suggest_open`
+  ignores path/text/projectOptions; `fcs_tests_for_symbol` ignores text.
+  Neither rename nor preview writes: the client applies the WorkspaceEdit.
+- [ ] Use the checked Quickstart.slnx in short examples: Order has 17 sites,
+  field Id has two constructions and one read. `describe` definition 13:8
+  (one-based line) and preview at zero-based 12:9 with newName describeOrder
+  covers Domain and App (two edits). Only claim this with verified live FSAC.
+  Avoid hard-coding a running version. Align the LLM and agent quick references.
+  Architecture: compare all Compile items in project order and direct dependencies.
+  Explain analyzer CLI trust, PATH, separate plugin configuration, disable flag.
+  Describe no-cursor incomplete results and restart vs retry, not just truncation.
 - [ ] Run `dotnet run --project docs/FsLangMcp.Docs.fsproj --no-restore -c Release -- check --strict`;
   require zero errors. Commit docs separately.
 - [ ] From a single clean revision run locked restore, Release build/test/pack
