@@ -43,12 +43,12 @@
       },
       "Nacara.Plugin.Changelog": {
         "type": "Direct",
-        "requested": "[1.0.0-beta.1, 1.0.0-beta.1]",
-        "resolved": "1.0.0-beta.1",
-        "contentHash": "UXTJyhg30VKpRJQ9rG840OnLyVnWOkioD8RiqBwxuW+0byG7gxLySsMejZeEQRGJDoVSz//Y+Jp8dJPbeEhqFw==",
+        "requested": "[1.0.0-beta.2, 1.0.0-beta.2]",
+        "resolved": "1.0.0-beta.2",
+        "contentHash": "KPpfWdBHMwUGiB+a9cuNX222it9wTj4a4cq4w4NkKoG9xM5wsGFG/ojWDYZkwQxZidMbIWpVlT4Z4HBzKADRZA==",
         "dependencies": {
           "FSharp.Core": "10.1.300",
-          "Nacara.Core": "2.0.0-beta.1"
+          "Nacara.Core": "2.0.0-beta.7"
         }
       },
       "Nacara.Plugin.Deploy.GitHubPages": {
