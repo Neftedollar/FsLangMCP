@@ -2381,7 +2381,7 @@ type LinkedSourceFixture() =
                 with _ ->
                     ()
 
-let private requireCompleteLinkedSweep (label: string) (page: JsonNode) =
+let internal requireCompleteLinkedSweep (label: string) (page: JsonNode) =
     let status = gs page "status"
     let coverage = page["coverage"]
     let complete = not (isNull coverage) && coverage["complete"].GetValue<bool>()
