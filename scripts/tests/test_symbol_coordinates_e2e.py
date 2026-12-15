@@ -296,11 +296,9 @@ class SymbolCoordinatesEndToEnd(unittest.TestCase):
         self.assertEqual("ok", selected["status"], selected)
         self.assertTrue(selected["result"]["readiness"]["projectOptions"], selected)
 
-        options_result, is_error = self.client.call_tool("fcs_get_project_options", {
-            "projectPath": str(explicit),
-        })
-        self.assertFalse(is_error, options_result)
-        raw_options = {"projectOptions": options_result["otherOptions"] + [str(linked)]}
+        # No SIGNATURE_CONTEXT: raw compiler arguments must win even over an
+        # explicit project. This FCS-only test does not require the proj-info CLI.
+        raw_options = {"projectOptions": ["--target:library", "--targetprofile:netcore", str(linked)]}
         integer_branch = ("int", INT32, 4, "ionide-proj-info")
         string_branch = ("string", STRING, 6, "ionide-proj-info")
         raw_string_branch = ("string", STRING, 6, "commandLineArgs")
