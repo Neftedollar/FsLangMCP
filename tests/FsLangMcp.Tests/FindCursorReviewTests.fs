@@ -544,6 +544,9 @@ type FindCursorPositiveEvidencePolicyTests() =
                 Assert.Equal(2, attempts)
         }
 
+// The diagnostic-refresh matrix must get through continuation construction
+// to distinguish a stale cursor from an incomplete validation.
+[<Collection("FsLangMcp find cursor boundary deadline isolation")>]
 type FindCursorReviewTests(fixture: FindCursorFixture, output: ITestOutputHelper) =
     interface IClassFixture<FindCursorFixture>
 
