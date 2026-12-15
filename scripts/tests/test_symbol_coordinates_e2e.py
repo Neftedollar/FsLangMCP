@@ -265,12 +265,20 @@ class SymbolCoordinatesEndToEnd(unittest.TestCase):
             "let useValue =", "    value", "",
         ])
         linked.write_text(source, encoding="utf-8")
+        # A script can be a compiled, linked item too. Keep a separate
+        # standalone .fsx below to catch leaking defines into unrelated scripts.
+        compiled_script = linked.with_name("Compiled.fsx")
+        compiled_script.write_text(source.replace("module Coordinates", "module Compiled"), encoding="utf-8")
         self.project.write_text(FSPROJ.replace(
             "</TargetFramework>",
             "</TargetFramework>\n"
             "    <DefineConstants>SIGNATURE_CONTEXT</DefineConstants>\n"
             f"    <LinkedSource>{escape(str(linked))}</LinkedSource>",
-        ).replace('Include="Library.fs"', 'Include="$(LinkedSource)" Link="Library.fs"'), encoding="utf-8")
+        ).replace(
+            '<Compile Include="Library.fs" />',
+            '<Compile Include="$(LinkedSource)" Link="Library.fs" />\n'
+            f'    <Compile Include={quoteattr(str(compiled_script))} Link="Compiled.fsx" />',
+        ), encoding="utf-8")
         explicit = self.root / "explicit" / "Explicit.fsproj"
         explicit.parent.mkdir()
         explicit.write_text(FSPROJ.replace(
@@ -306,6 +314,8 @@ class SymbolCoordinatesEndToEnd(unittest.TestCase):
             ("explicit selected", linked, {"projectPath": str(self.project)}, *integer_branch),
             ("explicit alternate", linked, {"projectPath": str(explicit)}, *string_branch),
             ("selected", linked, {}, *integer_branch),
+            ("explicit compiled script", compiled_script, {"projectPath": str(self.project)}, *integer_branch),
+            ("selected compiled script", compiled_script, {}, *integer_branch),
             ("empty raw options", linked, {"projectOptions": []}, *integer_branch),
             ("unrelated", unrelated, {}, *string_branch),
             ("raw options", linked, raw_options, *raw_string_branch),

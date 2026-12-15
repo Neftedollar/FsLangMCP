@@ -1125,8 +1125,9 @@ the file. This includes linked files outside the project directory and listed fi
 still unsaved. If the selected project does not own the file, normal file-based discovery still
 applies. A selected solution is not a single file's compiler context: let the tool discover its
 project or pass the compiling `.fsproj` explicitly, especially for a shared linked file.
-Standalone `.fsx` files can use script inference; simply selecting a `.fsproj` does not make a
-standalone script a project source.
+A linked `.fsx` listed as a compile item uses the project's references and defines.
+Standalone `.fsx` files can still use script inference; selecting a project does not make
+unlisted scripts part of it.
 
 If a new buffer is not in the evaluated compile list, supply the correct absolute path and
 owning `.fsproj`, add the source in the right compilation order if intended, and retry with the

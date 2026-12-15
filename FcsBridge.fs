@@ -5906,14 +5906,15 @@ type internal FcsBridge
         task {
             let selectedPath, ct = selectedProject
             let hasCommandLineOptions = projectOptions |> Option.exists (fun options -> not options.IsEmpty)
-            let isScript = String.Equals(Path.GetExtension(path), ".fsx", StringComparison.OrdinalIgnoreCase)
 
             ct.ThrowIfCancellationRequested()
 
             let! ownedOptions =
                 task {
-                    match projectPath, hasCommandLineOptions, isScript with
-                    | None, false, false ->
+                    // Even .fsx files can be Compile items. Only fall back to
+                    // script inference when the selected project doesn't own one.
+                    match projectPath, hasCommandLineOptions with
+                    | None, false ->
                         match explicitFsproj (Some selectedPath) with
                         | None -> return None
                         | Some fsproj ->
@@ -5941,7 +5942,7 @@ type internal FcsBridge
                                 // This probe is optional. Explicit project failures
                                 // still go through the original resolver unchanged.
                                 return None
-                    | _ -> return None // Explicit input and scripts use the original resolver.
+                    | _ -> return None // Explicit inputs use the original resolver.
                 }
 
             ct.ThrowIfCancellationRequested()
