@@ -1187,7 +1187,7 @@ module internal RenamePreviewShape =
     /// edit at the originating position. None when no covering edit is found.
     let private detectSymbol (ctx: Context) (grouped: (string * JsonNode list) list) : string option =
         grouped
-        |> List.tryFind (fun (uri, _) -> String.Equals(uri, ctx.OriginatingUri, StringComparison.OrdinalIgnoreCase))
+        |> List.tryFind (fun (uri, _) -> uri = ctx.OriginatingUri)
         |> Option.bind (fun (uri, edits) ->
             match ctx.LookupLines uri with
             | None -> None
@@ -1247,8 +1247,19 @@ module internal RenamePreviewShape =
                   "message", jstr reason ]
             :> JsonNode
         | Ok() ->
+            // FSAC can spell the same drive as d%3A instead of D:. Use the
+            // client's URI for the origin before grouping, reading the unsaved
+            // buffer and detecting its symbol. Keep other Unix paths case-sensitive.
+            let origin = DiagnosticIdentity.tryCanonicalFileKeyFromUri ctx.OriginatingUri
+            let normalizeOrigin (uri, edits) =
+                match origin, DiagnosticIdentity.tryCanonicalFileKeyFromUri uri with
+                | Some expected, Some actual when DiagnosticIdentity.pathComparer.Equals(expected, actual) ->
+                    ctx.OriginatingUri, edits
+                | _ -> uri, edits
+
             let grouped =
                 extractFileEdits workspaceEdit
+                |> List.map normalizeOrigin
                 |> List.groupBy fst
                 |> List.map (fun (uri, items) -> uri, (items |> List.collect snd))
 
@@ -3564,10 +3575,7 @@ type internal FsAutoCompleteBridge
             let originatingUri = toFileUri args.path
 
             let uriToPath (uri: string) =
-                try
-                    Uri(uri).LocalPath
-                with _ ->
-                    uri
+                DiagnosticIdentity.tryCanonicalFileKeyFromUri uri |> Option.defaultValue uri
 
             let tryReadLines (uri: string) =
                 try
@@ -3583,7 +3591,7 @@ type internal FsAutoCompleteBridge
             // Originating file: honour the unsaved buffer when provided so the
             // preview reflects what FSAC actually saw. Other files: read from disk.
             let lookupLines (uri: string) =
-                if String.Equals(uri, originatingUri, StringComparison.OrdinalIgnoreCase) then
+                if uri = originatingUri then
                     match args.text with
                     | Some t -> Some(RenamePreviewShape.splitLines t)
                     | None -> tryReadLines uri

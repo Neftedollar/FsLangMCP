@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `fcs_rename_preview` recognizes escaped Windows drive URIs from FSAC, uses
+  the current buffer for the originating file, and returns a local path.
+  It no longer treats distinct Unix paths differing only in case as the same file.
 - Both rename tools wait for FSAC to analyze the exact version of the originating
   document before requesting edits. Rapid buffer changes could otherwise return
   ranges for a previous identifier. A server that does not acknowledge the version
