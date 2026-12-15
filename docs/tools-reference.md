@@ -45,6 +45,13 @@ These two tools replace the legacy search/check entry points removed in v0.11.0.
 
 **Use when:** "Where is `X` defined?", "What calls `OrderId`?", "Which files set this record field?"
 
+**Position mode:** `kind=position` requires a single `query` plus `path` and 0-based `line`.
+The symbol name is resolved from the line rather than from `query`. Optional `word` filters the
+candidates even when a 0-based `character` is supplied. With `character`, select the candidate at
+that column or the first candidate if none covers it. Without `character`, omit the 0-based
+`occurrence` or pass `-1` for the first candidate; an oversized value selects the last.
+Values below `-1` are invalid even when `character` is supplied.
+
 **Inventory:** omitted/`auto` `kind` becomes `symbol`; `definition` is the only other supported
 kind. Exact matching is the default and `exact=false` means case-insensitive substring matching,
 not wildcards. Inventory returns no sites or snippets. Each query has independent
@@ -269,7 +276,7 @@ also matches. Changes to the selected context or member list and accepted restar
 still invalidate analysis. Retained entries continue to revalidate source, project,
 and dependency content; this is not a stale-cache mode or a faster initial sweep.
 
-**Response includes:** `loadedProjects`, `readiness` (`lsp` / `projectOptions` / `symbolIndex` flags plus `symbolIndexState` / `symbolIndexHint`), `lspLifecycleState`, `sessionGeneration`, `lspRestartRequested`, legacy `lspRestarted`, `lspReplacedExistingProcess`, and `fslangmcpVersion`. `lspRestarted` keeps mirroring the request for compatibility; `lspReplacedExistingProcess=true` means a pre-existing FSAC process was actually replaced, so first launch reports `false` there. Switching to a different context with `restartLsp=false` while FSAC is live returns `status="restart_required"` and leaves the active context unchanged.
+**Response includes:** `loadedProjects`, `readiness` (`lsp` / `projectOptions` / `symbolIndex` flags plus `symbolIndexState` / `symbolIndexHint`), `lspLifecycleState`, `sessionGeneration`, `lspRestartRequested`, legacy `lspRestarted`, `lspReplacedExistingProcess`, and `fslangmcpVersion`. `lspRestarted` keeps mirroring the request for compatibility; `lspReplacedExistingProcess=true` means a pre-existing FSAC process was actually replaced, so first launch reports `false` there. With live FSAC, `restartLsp=false` returns `status="restart_required"` if the selected target, workspace root or loadable project inventory changed. The active context is left unchanged.
 
 `symbolIndexState` includes a `not_warmed` state — the warm-up window elapsed with no warm signal *observed*, which is not proof the index failed to warm (`check` and every FCS-derived `find` site are unaffected either way; `find`'s zero-hit fallback IS the symbol index, so read its `fsacFallbackState` before reading a zero-hit `find` as absence — see `docs/tools-detailed.md`). On an unsatisfiable `global.json` SDK pin (`rollForward: "disable"` pinning a version not installed), `set_project` instead returns a typed `{status: "infrastructure_error", errorKind: "sdk_not_found", ...}` envelope carrying the requested version, the `global.json` path, and the installed SDK list — not a readiness payload.
 
@@ -624,7 +631,8 @@ true` flags a budget-close specifically; either close reason adds a `hint` namin
 
 **Key args:**
 - `projectPath` — optional after `set_project`
-- `severity` — filter by severity
+- `severity` — case-insensitive filter: `error`, `warning` (alias `warn`), `info` (alias `information`), or `hint`; omit or pass blank for all. SARIF `note` and `none` normalize to `info`, not `hint`.
+- `maxResults` — cap returned diagnostic rows (default 200, maximum 1000)
 
 **Use when:** Reading analyzer findings after wiring up analyzers. `project_health` reports whether analyzers are configured; this reports the actual diagnostics.
 
@@ -633,8 +641,13 @@ Run only in a trusted workspace with a trusted CLI and plugins. The server resol
 (for example, its default `packages/Analyzers` location). Project package references
 indicate setup, not plugins that the server will install or load automatically.
 Set `FSLANGMCP_DISABLE_ANALYZER_RUN=1` on the server to disable analyzer execution.
-`no_analyzers`, `analyzers_configured` (disabled or unavailable runner), and `run_failed`
-are not successful empty diagnostic sets. Check `partial` and per-project evidence before trusting zero.
+Check `status` and `note` before trusting zero. `ok` can be a successful empty run;
+`no_analyzers` means none are configured, and `analyzers_configured` means the runner is
+disabled or unavailable. `run_failed` reports failure or incomplete coverage and can still
+include findings from successful members of a solution. Those findings are not exhaustive.
+When findings are reported, `counts.total`, `counts.byAnalyzer`, and `counts.bySeverity`
+cover the severity-filtered findings before the row cap. `counts.returned` counts delivered
+rows; `truncated=true` indicates the cap omitted rows, not that a project run failed.
 
 ---
 

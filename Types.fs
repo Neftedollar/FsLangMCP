@@ -69,7 +69,8 @@ type SetProjectArgs =
       projectPath: string
       /// Override the workspace root; when omitted, inferred from projectPath.
       workspacePath: string option
-      /// When true, restarts the FSAC process before loading. Default true.
+      /// Default true: (re)start FSAC before loading. False selects for FCS without starting FSAC.
+      /// An existing live FSAC requires restartLsp=true if the target, root or loaded project inventory changed.
       restartLsp: bool option }
 
 type FSharpCompileArgs =
@@ -224,11 +225,12 @@ type FindArgs =
       path: string option
       /// 0-based line (LSP convention) for kind=position.
       line: int option
-      /// Identifier near the position to resolve (kind=position); pairs with line.
+      /// Optional identifier filter for kind=position, even when character is supplied.
       word: string option
-      /// 0-based occurrence index of `word` on the line. Default -1 (first match).
+      /// 0-based candidate index for kind=position. Omit or pass -1 for the first match.
+      /// Values below -1 are rejected; an oversized index selects the last match.
       occurrence: int option
-      /// 0-based column (LSP convention) for kind=position.
+      /// 0-based column (LSP convention) for kind=position. Overrides occurrence and falls back to the first match.
       character: int option
       /// Source-context lines requested per site. Default 0 — compact, one bounded
       /// lineText snippet only. Positive values emit before/after, capped at 8 lines
@@ -268,6 +270,7 @@ type FindArgs =
 /// and internal consumers; inventory is an explicit alternative, not N calls.
 type FindToolArgs =
     { /// Supply query for legacy site search, or queries for count-only inventory, never both.
+      /// kind=position requires query even though the search name is resolved from the position.
       /// kind=field takes the declaring type; exact Type.Field shorthand is supported when
       /// field is omitted. Whole declaring-type matches take precedence over shorthand.
       /// Bare field names are not resolved; qualify same-named declaring types to disambiguate.
@@ -288,16 +291,18 @@ type FindToolArgs =
       /// kind=field selector within the query's declaring type; suppresses Type.Field shorthand.
       /// Omit to find all fields on that type. Inventory does not support field selectors.
       field: string option
-      /// File context for position resolution or scope=file; inventory can filter this file.
+      /// File context, required for kind=position and scope=file; inventory can filter this file.
       path: string option
-      /// 0-based line for kind=position; not supported by inventory.
+      /// 0-based line, required for kind=position; not supported by inventory.
       line: int option
-      /// Identifier to locate on the line for kind=position. Omit to consider all identifier candidates.
+      /// Optional identifier filter for kind=position, even when character is supplied.
       word: string option
       /// 0-based candidate index for kind=position. Omit or pass -1 for the first match.
-      /// Ignored when character is given; not supported by inventory.
+      /// Values below -1 are rejected. Without character, an oversized index selects the last match.
+      /// A supplied character overrides candidate selection by occurrence. Not supported by inventory.
       occurrence: int option
-      /// 0-based column for kind=position; not supported by inventory.
+      /// Optional 0-based column for kind=position, tested against the candidates after word filtering.
+      /// If no candidate matches the column, falls back to the first match. Not supported by inventory.
       character: int option
       /// Site snippets: default 0, max 8 lines per side; inventory only supports 0.
       contextLines: int option
@@ -628,8 +633,9 @@ type FcsDeadCodeArgs =
 type FcsAnalyzerDiagnosticsArgs =
     { /// .fsproj / .sln / .slnx to inspect. Falls back to the active set_project when omitted.
       projectPath: string option
-      /// Filter diagnostics by normalized severity: "error" | "warning" | "info" | "hint".
-      /// When omitted, every severity passes through.
+      /// Optional case-insensitive filter: "error" | "warning" | "info" | "hint".
+      /// warn is an alias for warning; information is an alias for info.
+      /// SARIF note and none normalize to info, not hint. Omit or pass blank for all severities.
       severity: string option
       /// Maximum diagnostics returned in one page. Default 200, hard ceiling 1000.
       /// counts.byAnalyzer / counts.bySeverity still report true totals across the full

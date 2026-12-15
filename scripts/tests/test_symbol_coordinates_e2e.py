@@ -205,9 +205,12 @@ class SymbolCoordinatesEndToEnd(unittest.TestCase):
         ]
         for project_args in ({"projectPath": str(self.project)}, {}):
             if not project_args:
-                selected, is_error = self.client.call_tool("set_project", {"projectPath": str(self.project)})
+                selected, is_error = self.client.call_tool("set_project", {
+                    "projectPath": str(self.project), "restartLsp": False,
+                })
                 self.assertFalse(is_error, selected)
                 self.assertEqual("ok", selected["status"], selected)
+                self.assertEqual("not_started", selected["result"]["workspaceLoadStatus"], selected)
             for line, name, parameter_types in cases:
                 opening_paren = lines[line].index("(")
                 for character in (opening_paren, opening_paren + 1):

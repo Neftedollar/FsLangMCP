@@ -445,8 +445,9 @@ type NugetClassFieldTests(fx: FieldProbeFixture) =
             Assert.Equal("ok", result["status"].GetValue<string>())
 
             let flags name =
-                entries result
-                |> List.filter (fun row -> row["name"].GetValue<string>() = name)
+                let rows = entries result |> List.filter (fun row -> row["name"].GetValue<string>() = name)
+                Assert.Equal(2, rows.Length)
+                rows
                 |> List.map (fun row ->
                     row["signature"].GetValue<string>(),
                     (row["accessibility"].GetValue<string>(), row["isAbstract"].GetValue<bool>()))
@@ -465,9 +466,11 @@ type NugetClassFieldTests(fx: FieldProbeFixture) =
 
             let genericRows = entries result |> List.filter (fun row -> row["name"].GetValue<string>() = "Generic")
             Assert.Equal(2, genericRows.Length)
-            for row in genericRows do
-                let arity = row["genericParameters"].AsArray().Count
-                Assert.Equal((arity = 2), row["isAbstract"].GetValue<bool>())
+            let genericFlags =
+                genericRows
+                |> List.map (fun row -> row["genericParameters"].AsArray().Count, row["isAbstract"].GetValue<bool>())
+                |> List.sort
+            Assert.Equal<(int * bool) list>([ (1, false); (2, true) ], genericFlags)
 
             for name, concreteParameter in
                 [ "Shape", "Microsoft.FSharp.Core.int Microsoft.FSharp.Core.array"

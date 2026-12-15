@@ -93,6 +93,8 @@ let private withWorkspaceLoadRecorder (test: string -> FsAutoCompleteBridge -> T
         let scriptPath = Path.Combine(root, "fake-fsac.fsx")
         let rootLiteral = JsonSerializer.Serialize(root)
         let requestLine = "        let methodName = root.GetProperty(\"method\").GetString()"
+        let finishedNotification =
+            JsonSerializer.Serialize("""{"jsonrpc":"2.0","method":"fsharp/notifyWorkspace","params":{"status":"finished"}}""")
 
         let recorder =
             $"""{requestLine}
@@ -100,7 +102,11 @@ let private withWorkspaceLoadRecorder (test: string -> FsAutoCompleteBridge -> T
             let path = System.IO.Path.Combine({rootLiteral}, name)
             System.IO.File.WriteAllText(path, root.GetProperty("params").GetRawText())
         if methodName = "initialize" then capture "initialize.json"
-        if methodName = "fsharp/workspaceLoad" then capture "workspace-load.json"
+        if methodName = "fsharp/workspaceLoad" then
+            capture "workspace-load.json"
+            let notification = {finishedNotification}
+            Console.Out.Write("Content-Length: " + string notification.Length + "\r\n\r\n" + notification)
+            Console.Out.Flush()
 """
 
         let workspaceBefore = Environment.GetEnvironmentVariable("FSA_WORKSPACE_ROOT")
@@ -205,6 +211,73 @@ EndProject"""
         let restartedResult = restarted["result"]
         Assert.True(restartedResult["lspReplacedExistingProcess"].GetValue<bool>())
         assertWorkspaceLoad root expected
+    })
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Live solution cannot reselect changed members without restarting FSAC`` (missingOnly: bool) : Task =
+    withWorkspaceLoadRecorder (fun root bridge -> task {
+        let app = Path.Combine(root, "App.fsproj")
+        let domain = Path.Combine(root, "Domain.fsproj")
+        let solution = Path.Combine(root, "Workspace.slnx")
+        let writeMember memberName =
+            File.WriteAllText(solution, $"<Solution><Project Path=\"{memberName}.fsproj\" /></Solution>")
+
+        let assertReady (response: JsonNode) =
+            let result = response["result"]
+            let readiness = result["readiness"]
+            Assert.True(readiness["lsp"].GetValue<bool>(), response.ToJsonString())
+
+        File.WriteAllText(app, "<Project />")
+        File.WriteAllText(domain, "<Project />")
+        writeMember "App"
+
+        let! initial = selectWorkspace bridge solution true
+        Assert.Equal("ok", initial["status"].GetValue<string>())
+        assertReady initial
+        Assert.Equal<string>([| app |], bridge.LoadedProjects)
+        let generation = bridge.SessionGeneration
+        let pid = bridge.FsacProcess.Value.Id
+        let mutable invalidations = 0
+        let reselect () =
+            bridge.SetProjectWithAnalysisInvalidation(
+                { projectPath = solution; workspacePath = None; restartLsp = Some false },
+                (fun () -> invalidations <- invalidations + 1)
+            )
+
+        let! unchanged = reselect ()
+        Assert.Equal("ok", unchanged["status"].GetValue<string>())
+        assertReady unchanged
+        Assert.Equal(generation, bridge.SessionGeneration)
+        Assert.Equal(pid, bridge.FsacProcess.Value.Id)
+
+        writeMember (if missingOnly then "Missing" else "Domain")
+        let! rejected = reselect ()
+        Assert.Equal("restart_required", rejected["status"].GetValue<string>())
+        Assert.Equal(solution, rejected["activeProjectPath"].GetValue<string>())
+        Assert.Equal(root, rejected["activeWorkspaceRoot"].GetValue<string>())
+        Assert.Equal(generation, bridge.SessionGeneration)
+        Assert.Equal(pid, bridge.FsacProcess.Value.Id)
+        Assert.Equal(0, invalidations)
+        Assert.Equal<string>([| app |], bridge.LoadedProjects)
+        assertWorkspaceLoad root [| Uri(app).AbsoluteUri |]
+
+        if missingOnly then
+            let! noExistingProject = selectWorkspace bridge solution true
+            Assert.Equal("invalid_args", noExistingProject["status"].GetValue<string>())
+            Assert.Equal(generation, bridge.SessionGeneration)
+            Assert.Equal<string>([| app |], bridge.LoadedProjects)
+            writeMember "Domain"
+
+        let! restarted = selectWorkspace bridge solution true
+        Assert.Equal("ok", restarted["status"].GetValue<string>())
+        let restartedResult = restarted["result"]
+        Assert.True(restartedResult["lspReplacedExistingProcess"].GetValue<bool>())
+        assertReady restarted
+        Assert.NotEqual(generation, bridge.SessionGeneration)
+        Assert.Equal<string>([| domain |], bridge.LoadedProjects)
+        assertWorkspaceLoad root [| Uri(domain).AbsoluteUri |]
     })
 
 [<Fact>]

@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fcs_signature_help` resolves ordinary call-site overloads again.
 - Selected `.sln` and `.slnx` workspaces load the existing F# members in FSAC. The
   Quickstart demonstrates read-only cross-project rename in Domain and App.
+  With live FSAC, reselecting an edited solution whose loadable project inventory changed
+  requires `restartLsp=true`; a rejected no-restart selection leaves the active context intact.
 - Analyzer diagnostics recognize the configured CLI, distinguish successful empty
   reports from unavailable or failed runs, and preserve partial solution evidence.
 

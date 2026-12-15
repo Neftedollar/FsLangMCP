@@ -128,6 +128,30 @@ def evidence(errors: list[str], **details) -> dict:
     return {"status": "failed" if errors else "passed", "errors": errors, **details}
 
 
+def strict_json_loads(text: str):
+    def finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"nonfinite JSON number: {token}")
+        return value
+
+    # parse_constant catches NaN/Infinity; parse_float also catches exponent overflow.
+    return json.loads(text, parse_constant=finite_float, parse_float=finite_float)
+
+
+def sanitize_nonfinite(value, errors: list[str]):
+    # StdioClient already decoded the outer JSON envelope. Preserve malformed
+    # numbers as strings in raw evidence instead of losing the strict JSON report.
+    if isinstance(value, float) and not math.isfinite(value):
+        errors.append(f"invalid MCP response: nonfinite JSON number: {value!r}")
+        return repr(value)
+    if isinstance(value, dict):
+        return {key: sanitize_nonfinite(child, errors) for key, child in value.items()}
+    if isinstance(value, list):
+        return [sanitize_nonfinite(child, errors) for child in value]
+    return value
+
+
 def selection_evidence(payload: dict, fixture: Fixture) -> dict:
     result = payload.get("result") or {}
     selected = pick(result, ("projectPath", "solutionMode", "loadedProjects", "lspRestartRequested",
@@ -153,6 +177,13 @@ def find_evidence(payload: dict, fixture: Fixture, *, prime: bool = False) -> di
     errors = []
     top = {"status": "succeeded", "outcome": "matched", "projectsSwept": projects,
            "resultSetComplete": True, "totalSites": count, "returnedSiteCount": count}
+    optional_delivery = {
+        "truncated": False, "nextCursor": None, "deliveryStatus": "complete",
+        "sitesTruncatedByBudget": False, "paginationRestartRequired": False,
+        "retrySameCursor": False, "totalEstimateIsLowerBound": False,
+        "paginationIncompleteReason": None,
+    }
+    top.update({key: value for key, value in optional_delivery.items() if key in payload})
     check_fields(errors, "find", payload, top)
     resolution = {"complete": True, "fcsSiteCount": count, **requested}
     check_fields(errors, "resolution", payload.get("resolution") or {}, resolution)
@@ -249,10 +280,14 @@ def observe(client, tool, arguments, validate, *, timed: bool = False) -> dict:
     except WIRE_ERRORS as exc:
         return {**unavailable(exc), **timing(False)}
     try:
+        numerical_errors = []
+        response = sanitize_nonfinite(response, numerical_errors)
+        if numerical_errors:
+            return {**evidence(numerical_errors, response=response), **timing(True)}
         result = response["result"]
         if result.get("isError"):
             return {**evidence(["MCP tool error"], response=response), **timing(True)}
-        payload = json.loads(result["content"][0]["text"])
+        payload = strict_json_loads(result["content"][0]["text"])
     except WIRE_ERRORS as exc:
         return {**evidence([f"invalid MCP response: {exc}"], response=response), **timing(True)}
     measurement = timing(True)
@@ -357,8 +392,8 @@ def artifact(server: Path) -> dict:
     try:
         if not server.is_file():
             raise FileNotFoundError(server)
-        runtime = json.loads(server.with_suffix(".runtimeconfig.json").read_text(encoding="utf-8-sig"))
-        deps = json.loads(server.with_suffix(".deps.json").read_text(encoding="utf-8-sig"))
+        runtime = strict_json_loads(server.with_suffix(".runtimeconfig.json").read_text(encoding="utf-8-sig"))
+        deps = strict_json_loads(server.with_suffix(".deps.json").read_text(encoding="utf-8-sig"))
         libraries = [key for key in deps["libraries"] if key.split("/")[0] in {
             "FsLangMcp", "FSharp.Core", "FSharp.Compiler.Service", "Ionide.ProjInfo", "Ionide.ProjInfo.FCS",
             "ModelContextProtocol", "ModelContextProtocol.Core",

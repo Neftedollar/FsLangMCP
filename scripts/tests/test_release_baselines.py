@@ -137,6 +137,12 @@ class FixtureEvidenceTest(BaselineTest):
         from scripts.release_baselines import find_evidence
 
         self.assertEqual([], find_evidence(self.cold_payload(), self.cold)["errors"])
+        payload = self.cold_payload()
+        payload.update(truncated=False, nextCursor=None, deliveryStatus="complete",
+                       sitesTruncatedByBudget=False, paginationRestartRequired=False,
+                       retrySameCursor=False, totalEstimateIsLowerBound=False,
+                       paginationIncompleteReason=None)
+        self.assertEqual([], find_evidence(payload, self.cold)["errors"])
 
     def test_rejects_wrong_locations_kinds_files_and_duplicate_sites(self):
         from scripts.release_baselines import find_evidence
@@ -171,6 +177,58 @@ class FixtureEvidenceTest(BaselineTest):
         self.assertEqual("failed", result["status"])
         self.assertIsInstance(result["elapsedSeconds"], float)
         self.assertTrue(result["errors"])
+
+    def test_nonfinite_received_numbers_fail_and_preserve_strict_report(self):
+        class Client:
+            def request(self, method, arguments):
+                return response
+
+        for token, marker in (("NaN", "nan"), ("Infinity", "inf"), ("-Infinity", "-inf"),
+                              ("1e999", "inf"), ("-1e999", "-inf")):
+            for location in ("site_range", "ignored_metadata", "envelope"):
+                with self.subTest(token=token, location=location):
+                    payload = self.cold_payload()
+                    if location == "site_range":
+                        payload["sites"][0]["range"]["startColumn"] = "__TOKEN__"
+                    if location == "ignored_metadata":
+                        payload["other"] = {"nested": ["__TOKEN__"]}
+                    response = {"result": {"content": [{
+                        "text": json.dumps(payload).replace('"__TOKEN__"', token),
+                    }]}}
+                    if location == "envelope":
+                        response["extra"] = {"nested": [float(token)]}
+                    with patch.object(self.baselines.time, "perf_counter", side_effect=[13.0, 19.0]):
+                        sample = self.baselines.observe(
+                            Client(), "find", {},
+                            lambda reply: self.baselines.find_evidence(reply, self.cold), timed=True,
+                        )
+                    self.assertEqual("failed", sample["status"])
+                    self.assertTrue(sample["errors"])
+                    self.assertTrue(sample["timingComplete"])
+                    good = {"status": "passed", "elapsedSeconds": 1}
+                    summary = self.baselines.summarize([good, good, sample, good, good], 5)
+                    emitted = json.loads(json.dumps(summary, allow_nan=False))
+                    self.assertEqual([1, 1, 6, 1, 1],
+                                     [row["elapsedSeconds"] for row in emitted["samples"]])
+                    self.assertEqual([3], emitted["overLimitSamples"])
+                    if location == "envelope":
+                        self.assertEqual([marker], emitted["samples"][2]["response"]["extra"]["nested"])
+
+    def test_rejects_contradictory_delivery_signals(self):
+        from scripts.release_baselines import find_evidence
+
+        for key, value in (
+            ("truncated", True), ("nextCursor", "more"), ("deliveryStatus", "partial"),
+            ("deliveryStatus", "blocked"), ("sitesTruncatedByBudget", True),
+            ("paginationRestartRequired", True), ("retrySameCursor", True),
+            ("totalEstimateIsLowerBound", True), ("paginationIncompleteReason", "deadline_incomplete"),
+            ("truncated", 0),
+        ):
+            with self.subTest(key=key, value=value):
+                payload = {**self.cold_payload(), key: value}
+                report = find_evidence(payload, self.cold)
+                self.assertEqual("failed", report["status"])
+                self.assertTrue(any(f"find.{key}:" in error for error in report["errors"]))
 
     def test_rejects_incomplete_sweep_or_incomplete_delivery(self):
         from scripts.release_baselines import find_evidence

@@ -117,6 +117,22 @@ class InputSchemaEndToEnd(unittest.TestCase):
         description = self.description("find", "kind").lower()
         self.assertRegex(description, r"\bsymbol\b[^.;]*\bdefinitions and references\b")
 
+    def test_find_position_help_describes_required_and_optional_selectors(self):
+        self.assertRegex(self.description("find", "query"), r"kind=position requires query")
+        self.assertIn("required for kind=position", self.description("find", "path").lower())
+        self.assertIn("required for kind=position", self.description("find", "line").lower())
+        self.assertIn("even when character is supplied", self.description("find", "word"))
+        occurrence = self.description("find", "occurrence")
+        for statement in ("Omit or pass -1 for the first match", "below -1 are rejected", "selects the last match"):
+            self.assertIn(statement, occurrence)
+        self.assertIn("falls back to the first match", self.description("find", "character"))
+
+    def test_analyzer_severity_help_describes_aliases_and_sarif_levels(self):
+        description = self.description("fcs_analyzer_diagnostics", "severity")
+        for statement in ("warn is an alias for warning", "information is an alias for info",
+                          "SARIF note and none normalize to info", "hint"):
+            self.assertIn(statement, description)
+
     def test_make_internal_visible_tool_help_does_not_offer_column_selection(self):
         tool = next(tool for tool in self.tools if tool["name"] == "fcs_make_internal_visible")
         description = tool["description"].lower()

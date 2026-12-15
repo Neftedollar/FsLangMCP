@@ -2085,16 +2085,15 @@ type internal FsAutoCompleteBridge
                             let sameContext =
                                 runtimeProjectPath |> Option.exists (pathsEqual projectPath)
                                 && runtimeWorkspaceRoot |> Option.exists (pathsEqual resolvedWorkspace)
-
-                            let retainAnalysis =
-                                args.restartLsp = Some false
-                                && sameContext
                                 && runtimeLoadedProjects.Length = loadedProjects.Length
                                 && Array.forall2 pathsEqual runtimeLoadedProjects loadedProjects
 
+                            let retainAnalysis = not restartLsp && sameContext
+
                             if not restartLsp && lspWasRunning && not sameContext then
-                                // Do not create split-brain state: the advertised target and
-                                // live FSAC must always identify the same workspace.
+                                // A solution path can stay the same while its loadable
+                                // members change. Do not advertise a new inventory for
+                                // the old FSAC workspace load.
                                 restartRequired <- true
                             else
                                 // A completed RPC/process pair is not reusable. Reap it even
@@ -2139,7 +2138,7 @@ type internal FsAutoCompleteBridge
                                     [ "status", jstr "restart_required"
                                       "message",
                                       jstr
-                                          "A live fsautocomplete session is bound to another project context. Retry with restartLsp=true; the active context was not changed."
+                                          "A live fsautocomplete session is bound to a different project context or project inventory. Retry with restartLsp=true; the active context was not changed."
                                       "requestedProjectPath", jstr projectPath
                                       "activeProjectPath",
                                       runtimeProjectPath |> Option.map jstr |> Option.defaultValue null

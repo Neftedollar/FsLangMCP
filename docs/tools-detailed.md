@@ -58,9 +58,10 @@ elapsed time means.
 
 With LSP startup enabled, FSAC loads the existing F# member projects of a selected solution.
 An empty solution, or an LSP startup request with no existing F# members, returns `invalid_args`.
-If a solution declares F# members that are all missing, you can select it with `restartLsp=false`
-for FCS inspection, but missing members are not analyzed and a zero is not proof of absence.
-Switching targets while reusing a live FSAC session can require `restartLsp=true`.
+Without live FSAC, a solution declaring only missing F# members can still be selected with
+`restartLsp=false` for FCS inspection, but those members are not analyzed and a zero is not
+proof of absence. With live FSAC, a change to the target, workspace root or loadable project
+inventory requires `restartLsp=true` even when the solution path has not changed.
 
 1. **`not_warmed` is not evidence of a problem.** FSAC's symbol index is queried only as a
    fallback, when `find`'s own FCS sweep comes up empty. A session where `find` keeps resolving
@@ -106,8 +107,9 @@ defaults `countsOnly` to `true`; `query` plus `countsOnly=true` requests the sam
 Without `countsOnly=true`, the legacy single-`query` behavior is unchanged. `kind` (default `auto`)
 and `scope` (default `auto`) shape the sweep. `exact` (default `true`) toggles exact-vs-substring
 matching; it never enables wildcard syntax. `member` /
-`field` restrict the member-usage / record-field unions. `path` + `line` + `word` + `occurrence` +
-`character` anchor `kind=position`. `contextLines` (default 0), `includeDeclaration` (default true),
+`field` restrict the member-usage / record-field unions. `kind=position` requires a single
+`query` plus `path` and `line`; `word`, `occurrence`, and `character` are optional selectors.
+`contextLines` (default 0), `includeDeclaration` (default true),
 `includeInfo` (default false), `includeSiteTypes` (default false — see *Field-impact mode*),
 `projectPath` (falls back to active `set_project`), `maxResults`
 (default 80, valid range 1..1000), `timeoutMs` (default 120000, non-negative), and `cursor` round
@@ -428,7 +430,12 @@ position, or any other identity input. Fixed metadata overflow uses
 | `members` | Member-usage sites on a type; pair with `member` |
 | `field` | Record field use sites — `query="Card", field="Name"`, or exact `query="Card.Name"` without a selector |
 | `definition` | Definition sites only |
-| `position` | Resolve at `path` + 0-based `line`; an explicit 0-based `character` takes precedence. Otherwise `word` is an optional filter and an omitted or negative `occurrence` selects the first match. |
+| `position` | Requires a single `query`, `path` and 0-based `line`. Resolve the search name from the line; `word` optionally filters its candidates even when `character` is provided. |
+
+For `position`, a supplied 0-based `character` chooses the candidate at that column, or falls
+back to the first candidate if none covers it. Without `character`, use 0-based `occurrence`
+to select a candidate: omit it or pass `-1` for the first, or use an index beyond the candidate
+count to select the last. Values below `-1` are rejected even when supplying `character`.
 
 | `scope` | Breadth |
 |---------|---------|
@@ -591,8 +598,9 @@ the bare call already swept all of them.
    incomplete sweep use `status="partial"` because more sites may still exist.
 2. **`exact=true` is the default** — set `exact=false` for case-insensitive substring matching;
    broad substrings on common names ("Id", "Create") can return large pages.
-3. **`kind=position` needs coordinates** — supply `path` + `line` + (`word` or `character`).
-   0-based LSP coordinates apply.
+3. **`kind=position` needs a single `query`, `path` and 0-based `line`.**
+   Neither `word` nor `character` is required; when present, they filter and select candidates
+   as described under *kind and scope*.
 4. **`siteType` never predicts the post-edit type.** It is the current typecheck's answer only;
    run `check` after the edits for the "after" verdict (see *Field-impact mode*).
 
@@ -929,7 +937,9 @@ Paginated; default 500, max 2000. A miss adds `hint`, plus `candidatePackages` w
    a complete CLR type dump.
 6. Renders each `FSharpGenericParameter.Constraints` collection both structurally and as a
    `where T : ...` suffix in the signature.
-7. Overloaded methods appear as separate entries with distinct `signature` strings.
+7. Overloaded methods appear as separate entries, but formatted `signature` strings
+   can be identical (for example, `Generic<T>(int)` and `Generic<T,U>(int)`).
+   Inspect `genericParameters` as well; do not deduplicate entries by `signature`.
 8. Filters by accessibility (public/protected by default; `includeNonPublic=true` for private/internal).
 9. Returns a paginated list with cursor mechanics identical to `fcs_nuget_types`.
 
