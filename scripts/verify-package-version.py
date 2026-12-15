@@ -4,13 +4,15 @@
 The script uses only the Python standard library. It checks the NuGet metadata,
 installs the exact local package into an isolated tool directory when needed,
 checks `fslangmcp --version`, `initialize.serverInfo.version`, and the packaged
-`fslangmcp_version` MCP tool. This catches the release failure where
+`fslangmcp_version` MCP tool. With --input-baseline, also check the installed
+server's input schemas and parameter help. This catches the release failure where
 PackageVersion is changed at pack time while an older assembly is reused.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -126,7 +128,36 @@ def verify_initialize_server_version(initialize: dict, expected_version: str) ->
     return server_version
 
 
-def verify_installed_tool(tool: Path, expected_version: str) -> tuple[str, str]:
+def verify_input_contract(reply: dict, baseline: dict) -> None:
+    """Compare installed wire schemas, ignoring only direct property descriptions."""
+    result = reply.get("result")
+    if "error" in reply or not isinstance(result, dict) or result.get("nextCursor"):
+        fail("expected one complete tools/list result from the packaged server")
+    tools = result.get("tools")
+    if not isinstance(tools, list) or not tools:
+        fail("packaged tools/list returned no tools")
+    schemas = {}
+    for tool in tools:
+        name = tool.get("name") if isinstance(tool, dict) else None
+        if not isinstance(name, str) or not name or name in schemas:
+            fail(f"invalid or duplicate packaged tool name: {name!r}")
+        schema = copy.deepcopy(tool.get("inputSchema"))
+        if not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
+            fail(f"missing packaged input schema: {name}")
+        for field, spec in schema["properties"].items():
+            help_text = spec.pop("description", None) if isinstance(spec, dict) else None
+            if not isinstance(help_text, str) or not help_text.strip():
+                fail(f"missing packaged argument help: {name}.{field}")
+        schemas[name] = schema
+    if schemas != baseline:
+        changed = sorted(name for name in schemas.keys() | baseline.keys()
+                         if schemas.get(name) != baseline.get(name))
+        fail(f"packaged input schema mismatch: {', '.join(changed)}")
+
+
+def verify_installed_tool(
+    tool: Path, expected_version: str, baseline: dict | None = None
+) -> tuple[str, str]:
     process = subprocess.Popen(
         [str(tool)],
         stdin=subprocess.PIPE,
@@ -211,6 +242,9 @@ def verify_installed_tool(tool: Path, expected_version: str) -> tuple[str, str]:
                 f"expected {expected_version!r}, got {product_version!r}"
             )
 
+        if baseline is not None:
+            send({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+            verify_input_contract(read_json_response(responses, 3, 20.0), baseline)
         return server_info_version, product_version
     finally:
         try:
@@ -263,6 +297,7 @@ def main() -> int:
     parser.add_argument("--package", required=True, type=Path)
     parser.add_argument("--expected-version", required=True)
     parser.add_argument("--installed-tool", type=Path)
+    parser.add_argument("--input-baseline", type=Path, help="Verify installed schemas and argument help")
     parser.add_argument("--write-sha256", type=Path)
     args = parser.parse_args()
 
@@ -281,6 +316,11 @@ def main() -> int:
             f"got {metadata_version!r}"
         )
     runtime_size = packaged_runtime_size(package)
+    baseline = None
+    if args.input_baseline:
+        baseline = json.loads(args.input_baseline.read_text(encoding="utf-8"))
+        if not isinstance(baseline, dict) or not baseline:
+            fail("expected a nonempty input schema baseline")
 
     dotnet = os.environ.get("DOTNET_HOST_PATH") or shutil.which("dotnet")
     if not dotnet:
@@ -292,7 +332,7 @@ def main() -> int:
             fail(f"installed tool does not exist: {executable}")
         cli_version = verify_cli_version(executable, expected_version)
         server_info_version, runtime_version = verify_installed_tool(
-            executable, expected_version
+            executable, expected_version, baseline
         )
     else:
         with tempfile.TemporaryDirectory(prefix="fslangmcp-package-smoke-") as temp_name:
@@ -345,7 +385,7 @@ def main() -> int:
 
             cli_version = verify_cli_version(executable, expected_version)
             server_info_version, runtime_version = verify_installed_tool(
-                executable, expected_version
+                executable, expected_version, baseline
             )
 
     digest = hashlib.sha256(package.read_bytes()).hexdigest()
@@ -360,6 +400,9 @@ def main() -> int:
     print(f"cli_version={cli_version}")
     print(f"server_info_version={server_info_version}")
     print(f"runtime_version={runtime_version}")
+    if baseline is not None:
+        print(f"verified_tool_schemas={len(baseline)}")
+        print(f"described_inputs={sum(len(s['properties']) for s in baseline.values())}")
     print(f"sha256={digest}")
     return 0
 

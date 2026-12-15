@@ -2413,6 +2413,9 @@ let internal requireCompleteLinkedSweep (label: string) (page: JsonNode) =
         let evidence = Assert.Single(coverage["phases"].AsArray() |> Seq.filter (fun row -> gs row "phase" = phase))
         Assert.Equal("complete", gs evidence "status")
 
+// The canonical-page comparison needs a complete first response for all five
+// projects. Avoid competing with other fixtures for the real response deadline.
+[<Collection("FsLangMcp find cursor boundary deadline isolation")>]
 type FindLinkedSourceTests(fx: LinkedSourceFixture) =
     interface IClassFixture<LinkedSourceFixture>
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import re
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -415,6 +417,62 @@ class RuntimeSmokeValidatorTests(unittest.TestCase):
 
 
 class PackageVersionContractTests(unittest.TestCase):
+    def test_matching_versions_do_not_mask_missing_installed_help(self) -> None:
+        version = "1.0.0-rc.1"
+        baseline = {"example": {"properties": {"path": {"type": "string"}}}}
+        replies = [
+            {"serverInfo": {"version": version}},
+            {"content": [{"type": "text", "text": json.dumps({"fslangmcpVersion": version})}]},
+            {"tools": [{"name": "example", "inputSchema": baseline["example"]}]},
+        ]
+        for contract in (None, baseline):
+            messages = []
+            process = Mock(returncode=0, stderr=io.StringIO())
+            process.stdin.write.side_effect = lambda line: messages.append(json.loads(line))
+            process.stdout = io.StringIO("".join(
+                json.dumps({"id": i, "result": result}) + "\n" for i, result in enumerate(replies, 1)
+            ))
+            with self.subTest(contract=contract), patch.object(
+                package_verifier.subprocess, "Popen", return_value=process
+            ):
+                if contract is None:
+                    self.assertEqual(
+                        (version, version), package_verifier.verify_installed_tool(Path("test"), version)
+                    )
+                    self.assertNotIn("tools/list", [m["method"] for m in messages])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "example.path"):
+                        package_verifier.verify_installed_tool(Path("test"), version, contract)
+                    self.assertEqual("tools/list", messages[-1]["method"])
+
+    def test_installed_help_is_required_on_every_direct_property(self) -> None:
+        field = {"type": "string", "description": "Absolute path."}
+        tool = {"name": "example", "inputSchema": {"properties": {"path": field}}}
+        baseline = {"example": {"properties": {"path": {"type": "string"}}}}
+        reply = {"result": {"tools": [tool]}}
+        package_verifier.verify_input_contract(reply, baseline)
+        for bad in (None, "", "   ", 42):
+            field["description"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "example.path"):
+                package_verifier.verify_input_contract(reply, baseline)
+        del field["description"]
+        with self.assertRaisesRegex(RuntimeError, "example.path"):
+            package_verifier.verify_input_contract(reply, baseline)
+
+    def test_installed_contract_rejects_drift_and_incomplete_inventories(self) -> None:
+        schema = {"properties": {"path": {"type": "string", "description": "A path."}}}
+        tool = {"name": "example", "inputSchema": schema}
+        baseline = {"example": {"properties": {"path": {"type": "string"}}}}
+        for result in (
+            {"tools": [tool, tool]},
+            {"tools": []},
+            {"tools": [tool], "nextCursor": "more"},
+            {"tools": [tool | {"name": "other"}]},
+            {"tools": [tool | {"inputSchema": schema | {"required": ["path"]}}]},
+        ):
+            with self.subTest(result=result), self.assertRaises(RuntimeError):
+                package_verifier.verify_input_contract({"result": result}, baseline)
+
     def test_packaged_runtime_must_be_present_and_nonempty(self) -> None:
         with tempfile.TemporaryDirectory() as temp_name:
             root = Path(temp_name)
@@ -463,6 +521,14 @@ class PackageVersionContractTests(unittest.TestCase):
 
 
 class WorkflowGateContractTests(unittest.TestCase):
+    def test_both_installed_package_checks_require_the_published_input_baseline(self) -> None:
+        for workflow in ("live-fsac.yml", "publish.yml"):
+            with self.subTest(workflow=workflow):
+                source = (REPOSITORY_ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
+                command = source.split("scripts/verify-package-version.py ", 1)[1].split("\n\n", 1)[0]
+                self.assertIn("--installed-tool ", command)
+                self.assertIn("--input-baseline scripts/tests/input-schema-0.21.0.json", command)
+
     def test_passing_test_evidence_is_retained_as_distinct_trx_only_artifacts(self) -> None:
         def step_block(workflow: str, name: str) -> str:
             match = re.search(
