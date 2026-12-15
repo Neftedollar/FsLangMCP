@@ -74,12 +74,12 @@
       },
       "Nacara.Plugin.LinkValidator": {
         "type": "Direct",
-        "requested": "[1.0.0-beta.2, 1.0.0-beta.2]",
-        "resolved": "1.0.0-beta.2",
-        "contentHash": "ccaoEGazwzU6eMRXuGsurWaP2bUBoDBNEsF7gLyE6LzrZZhsRMbCpMRN/vOK+EzIHHg4JGfvkBsB1BJyD2wZ7g==",
+        "requested": "[1.0.0-beta.3, 1.0.0-beta.3]",
+        "resolved": "1.0.0-beta.3",
+        "contentHash": "aBj/+v+ffloQXUB79+JcI52C/Mfn3RF4CMrCzSNbxHQA7KmnNicdNEtn1uFqRb6lUVacMqb/qBA34yODmw+0MQ==",
         "dependencies": {
           "FSharp.Core": "10.1.300",
-          "Nacara.Core": "2.0.0-beta.4"
+          "Nacara.Core": "2.0.0-beta.7"
         }
       },
       "Nacara.Plugin.Markdown": {
