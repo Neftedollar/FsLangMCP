@@ -43,7 +43,7 @@ For per-client instructions — Claude Code, Cursor, Codex, Copilot, generic std
 Call `set_project` with the path to your `.fsproj`, `.sln`, `.slnx`, or project directory. A directory is searched recursively when it has no top-level workspace file: one nested project/solution is selected, while multiple candidates return `ambiguous_workspace` so you can choose explicitly. You only need to do this once; the project context persists for all subsequent calls.
 
 ```text
-set_project { "projectPath": "/absolute/path/to/MyApp.sln" }
+set_project { "projectPath": "/abs/quickstart/Quickstart.slnx" }
 ```
 
 The response includes `readiness` flags (`lsp`, `projectOptions`, `symbolIndex`) and `loadedProjects`. Wait until `readiness.lsp` is `true` before calling LSP-proxy tools. If `symbolIndex` is `false`, follow `symbolIndexState` and the actionable `symbolIndexHint`; `check` and `find`'s own FCS sweep remain available while the FSAC index warms. Only `find`'s zero-hit fallback rides on the index — it reports `fsacFallbackState` when it could not run.
@@ -53,21 +53,23 @@ The response includes `readiness` flags (`lsp`, `projectOptions`, `symbolIndex`)
 **`find`** answers "where is X used or defined?" across every project in the solution. It resolves definitions, references, record-field set sites, and member call-sites in one sweep — no grep noise from comments or unrelated types:
 
 ```text
-find { "query": "OrderId", "kind": "definition" }
-find { "query": "OrderId" }                        // all sites
-find { "query": "Ship", "kind": "members", "member": "Ship" }  // member call-sites
+find { "query": "describe", "kind": "definition" }
+find { "query": "Order" }
+find { "query": "Order", "kind": "field", "field": "Id" }
 ```
 
-For an exhaustive refactor count, require both `coverage.complete=true` (all requested projects
-were analyzed) and `resolution.complete=true` (this response contains the whole site set). Follow
-`nextCursor` while `truncated=true`; a final cursor page is not exhaustive by itself because it
-omits earlier pages.
+`kind=symbol` includes references; use `kind=definition` for just definitions.
+For an exhaustive refactor count, check that `coverage.complete=true` and that you have the
+whole site set (`resolution.complete=true` on a single response, or all pages of one cursor
+sequence). A final cursor page is not exhaustive by itself. An incomplete response can have no
+cursor: fix the coverage problem and restart from page one. A stale or mismatch cursor also
+requires a restart; retry the same cursor only when `retrySameCursor=true`.
 
 **`check`** answers "did my edit compile?" with a fresh in-process type-check. It never reports a stale-cache false-clean:
 
 ```text
-check {}                           // whole workspace, auto scope
-check { "scope": "file", "path": "/abs/path/Domain/Order.fs" }
+check {}                           // workspace after selecting the solution
+check { "scope": "file", "path": "/abs/quickstart/Domain/Order.fs" }
 ```
 
 `clean` is scoped to the current FCS/check profile. It is not proof that every build
@@ -81,22 +83,24 @@ Once you have a base signal from `find` and `check`, the other 33 tools let you 
 
 ### Minimal session example
 
+Restore the [two-project Quickstart](https://github.com/Neftedollar/FsLangMCP/tree/main/examples), substitute its absolute path for `/abs/quickstart`, and wait for both FSAC and project options to be ready.
+
+```text
+set_project {"projectPath":"/abs/quickstart/Quickstart.slnx"}
+→ Domain and App loaded; readiness.lsp=true, readiness.projectOptions=true
+check {}
+→ verdict="clean", fresh=true
+find {"query":"Order"}
+→ 17 sites across both projects
+find {"query":"Order","kind":"field","field":"Id"}
+→ two record constructions and one field read
+find {"query":"describe","kind":"definition"}
+→ Domain/Order.fs at 13:8 (1-based line, 0-based column)
+fcs_rename_preview {"path":"/abs/quickstart/Domain/Order.fs","line":12,"character":9,"newName":"describeOrder"}
+→ crossProject=true, totalEdits=2, fileCount=2 (Domain and App); no writes
 ```
-1. set_project  {"projectPath": "/abs/path/MyApp.sln"}
-   → readiness.lsp=true, loadedProjects=[...], fslangmcpVersion="0.19.0"
 
-2. check  {}
-   → verdict="clean"
-
-3. find  {"query": "OrderId", "kind": "definition"}
-   → [Domain/Order.fs:12 definition `type OrderId = ...`]
-
-4. fcs_file_outline  {"path": "/abs/path/Domain/Order.fs"}
-   → module/type headers, memberCounts by kind
-
-5. fcs_rename_preview  {"path": "/abs/path/Domain/Order.fs", "line": 12, "character": 5, "newName": "OrderIdentifier"}
-   → edits grouped by file, totalEdits=7, crossProject=false
-```
+`textDocument_rename` returns the corresponding `WorkspaceEdit` for the client to apply; the server does not write files.
 
 ## Next steps
 
@@ -104,3 +108,4 @@ Once you have a base signal from `find` and `check`, the other 33 tools let you 
 - **All 35 tools**: [Tools reference](tools-reference.md) — the complete surface grouped by intent.
 - **Troubleshooting**: [Troubleshooting](troubleshooting.md) — symptom-keyed remediation.
 - **Multi-agent patterns**: [Agent integration guide](https://github.com/Neftedollar/FsLangMCP/blob/main/AGENT_INTEGRATION.md) — tool-discipline snippets, subagent briefs, and feedback routing.
+- **Release checks and their limits**: [Release evidence](https://github.com/Neftedollar/FsLangMCP/blob/main/docs/release-evidence.md).

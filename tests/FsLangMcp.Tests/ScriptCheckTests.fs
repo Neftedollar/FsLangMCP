@@ -16,6 +16,10 @@ let private args: CheckArgs =
 let private text (node: JsonNode) (key: string) = node[key].GetValue<string>()
 let private integer (node: JsonNode) (key: string) = node[key].GetValue<int>()
 
+let private assertSameMessages (expected: JsonNode array) (actual: JsonNode array) =
+    let messages (nodes: JsonNode array) = nodes |> Array.map (fun d -> text d "message") |> Set.ofArray
+    Assert.Equal<Set<string>>(messages expected, messages actual)
+
 let private withScript (run: string -> Task) : Task =
     task {
         let root = Path.Combine(Path.GetTempPath(), $"fslangmcp_script_{Guid.NewGuid():N}")
@@ -154,8 +158,7 @@ let ``compact script check does not combine distinct obsolete messages with trai
         Assert.Equal(4, fullWarnings.Length)
         Assert.Equal(2, groups.Length)
         Assert.All(groups, fun d -> Assert.Equal(2, integer d "count"))
-        let messages nodes = nodes |> Array.map (fun d -> text d "message") |> Set.ofArray
-        Assert.Equal<Set<string>>(messages fullWarnings, messages groups)
+        assertSameMessages fullWarnings groups
     })
 
 [<Fact>]

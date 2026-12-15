@@ -8,7 +8,7 @@ toc:
 
 The MCP description tells you *whether* to call a tool; this file tells you *how it works internally*.
 
-**Start here.** `find` and `check` are the primary entry points in the 35-tool v0.19.0 surface.
+**Start here.** `find` and `check` are the primary entry points in the 35-tool surface.
 The consolidation aliases below were removed in v0.11.0 and are no longer registered:
 
 | Removed names | Current route |
@@ -22,8 +22,8 @@ The consolidation aliases below were removed in v0.11.0 and are no longer regist
 
 ## set_project
 
-**Routing description:** Initializes or switches the active FSAC/LSP context. Every other tool
-resolves its project against whatever `set_project` last bound. Returns a `readiness` object with
+**Routing description:** Initializes or switches the active project and FSAC/LSP context.
+Most FCS tools can also use an explicit project. Returns a `readiness` object with
 both the stable boolean flags (`lsp`, `projectOptions`, `symbolIndex`) and a richer
 `symbolIndexState` / `symbolIndexHint` pair that explains *why* `symbolIndex` is `false` and what
 to do about it. On an unsatisfiable `global.json` SDK pin, `set_project` instead returns a typed
@@ -55,6 +55,13 @@ duplicated `TimeSpan.FromSeconds 3.0` literals; it does not make the two surface
 elapsed time means.
 
 ### Caveats
+
+With LSP startup enabled, FSAC loads the existing F# member projects of a selected solution.
+An empty solution, or an LSP startup request with no existing F# members, returns `invalid_args`.
+Without live FSAC, a solution declaring only missing F# members can still be selected with
+`restartLsp=false` for FCS inspection, but those members are not analyzed and a zero is not
+proof of absence. With live FSAC, a change to the target, workspace root or loadable project
+inventory requires `restartLsp=true` even when the solution path has not changed.
 
 1. **`not_warmed` is not evidence of a problem.** FSAC's symbol index is queried only as a
    fallback, when `find`'s own FCS sweep comes up empty. A session where `find` keeps resolving
@@ -100,8 +107,9 @@ defaults `countsOnly` to `true`; `query` plus `countsOnly=true` requests the sam
 Without `countsOnly=true`, the legacy single-`query` behavior is unchanged. `kind` (default `auto`)
 and `scope` (default `auto`) shape the sweep. `exact` (default `true`) toggles exact-vs-substring
 matching; it never enables wildcard syntax. `member` /
-`field` restrict the member-usage / record-field unions. `path` + `line` + `word` + `occurrence` +
-`character` anchor `kind=position`. `contextLines` (default 0), `includeDeclaration` (default true),
+`field` restrict the member-usage / record-field unions. `kind=position` requires a single
+`query` plus `path` and `line`; `word`, `occurrence`, and `character` are optional selectors.
+`contextLines` (default 0), `includeDeclaration` (default true),
 `includeInfo` (default false), `includeSiteTypes` (default false — see *Field-impact mode*),
 `projectPath` (falls back to active `set_project`), `maxResults`
 (default 80, valid range 1..1000), `timeoutMs` (default 120000, non-negative), and `cursor` round
@@ -422,7 +430,12 @@ position, or any other identity input. Fixed metadata overflow uses
 | `members` | Member-usage sites on a type; pair with `member` |
 | `field` | Record field use sites — `query="Card", field="Name"`, or exact `query="Card.Name"` without a selector |
 | `definition` | Definition sites only |
-| `position` | Exact-position resolution; needs `path` + `line` + `word`/`character` |
+| `position` | Requires a single `query`, `path` and 0-based `line`. Resolve the search name from the line; `word` optionally filters its candidates even when `character` is provided. |
+
+For `position`, a supplied 0-based `character` chooses the candidate at that column, or falls
+back to the first candidate if none covers it. Without `character`, use 0-based `occurrence`
+to select a candidate: omit it or pass `-1` for the first, or use an index beyond the candidate
+count to select the last. Values below `-1` are rejected even when supplying `character`.
 
 | `scope` | Breadth |
 |---------|---------|
@@ -585,8 +598,9 @@ the bare call already swept all of them.
    incomplete sweep use `status="partial"` because more sites may still exist.
 2. **`exact=true` is the default** — set `exact=false` for case-insensitive substring matching;
    broad substrings on common names ("Id", "Create") can return large pages.
-3. **`kind=position` needs coordinates** — supply `path` + `line` + (`word` or `character`).
-   0-based LSP coordinates apply.
+3. **`kind=position` needs a single `query`, `path` and 0-based `line`.**
+   Neither `word` nor `character` is required; when present, they filter and select candidates
+   as described under *kind and scope*.
 4. **`siteType` never predicts the post-edit type.** It is the current typecheck's answer only;
    run `check` after the edits for the "after" verdict (see *Field-impact mode*).
 
@@ -644,6 +658,19 @@ on the affected `perProject` row. Fast workspace expectation failures may expose
 `blockingReasons`. Timeout, cancellation, admission pressure, generic project failures, and an
 untyped unavailable FSAC snapshot remain separately classified as `timeout`, `cancelled`,
 `fcs_worker_busy`, `project_failure`, and `fsac_unavailable`.
+
+For a trusted file check, a discovered `.fsproj` that fails to load is not the
+same as an unowned file. Expect `unknown`, `analyzed=false`, and `groundTruth=false`
+instead of diagnostics inferred from a script. If the reason mentions
+`ResolvePackageAssets`, check which SDK the server selects from the project directory.
+Use that SDK to run `dotnet restore` on the project or solution, then retry. Mixing
+SDKs can leave incompatible NuGet assets even after a successful Release build.
+
+With no project to discover, standalone `.fs` files still use `scriptInference`
+with .NET SDK references. A trusted check resolves the SDK from the file's
+directory on each call, including after `global.json` changes. An unsatisfied
+exact pin reports `sdk_not_found`; other SDK resolution failures report
+`project_failure`. This cannot infer a project's private references or defines.
 
 | `speed` | Behaviour |
 |---------|-----------|
@@ -914,13 +941,18 @@ Paginated; default 500, max 2000. A miss adds `hint`, plus `candidatePackages` w
      compiler-generated backing fields (`Name@`, `<Prop>k__BackingField`) filtered out so an
      auto-property is not duplicated by its hidden field
    - `UnionCases` — F# union cases (only for union types)
-5. Reads method accessibility from ECMA-335 metadata when possible, without loading/executing the
-   assembly. Project-system `obj/.../ref` assemblies are paired with their implementation under
-   `bin/...`; NuGet `ref/<tfm>` assemblies are paired with `lib/<tfm>` when shipped. Ambiguous or
-   unavailable metadata falls back to FCS.
+5. Reads CLR accessibility and abstractness from ECMA-335 metadata without loading or executing
+   the assembly. Resolves overloads by declaring type, method name, generic arity, and parameter
+   types rather than by name alone. Project-system `obj/.../ref` assemblies are paired with their
+   implementation under `bin/...`; NuGet `ref/<tfm>` assemblies are paired with `lib/<tfm>` when
+   shipped. If an exact identity is ambiguous or unavailable, uses metadata only when the matching
+   methods agree, otherwise falls back to FCS. This does not make formatted display signatures
+   a complete CLR type dump.
 6. Renders each `FSharpGenericParameter.Constraints` collection both structurally and as a
    `where T : ...` suffix in the signature.
-7. Overloaded methods appear as separate entries with distinct `signature` strings.
+7. Overloaded methods appear as separate entries, but formatted `signature` strings
+   can be identical (for example, `Generic<T>(int)` and `Generic<T,U>(int)`).
+   Inspect `genericParameters` as well; do not deduplicate entries by `signature`.
 8. Filters by accessibility (public/protected by default; `includeNonPublic=true` for private/internal).
 9. Returns a paginated list with cursor mechanics identical to `fcs_nuget_types`.
 
@@ -1007,18 +1039,17 @@ accessibility, and `isObsolete`. Set `includeNonPublic=true` for internals. Pagi
 
 ## fcs_make_internal_visible
 
-**Routing description:** Drop the `private` keyword from a declaration at
-`(line, character)` — a non-destructive workspace edit that returns
-`{ status, edits, appliedPreview, originalLineText }` and does NOT write the file. Use before
-tests need to call internals. Returns `{ status: "no_action", reason }` when the position has no
-symbol or the line has no recognized `private` modifier. Variant B (auto-add `InternalsVisibleTo`
-on the test project) is a planned follow-up.
+**Routing description:** Preview removing `private` from a declaration selected by 0-based
+`line`; `character` is required for compatibility but ignored. The response contains
+`{ status, edits, appliedPreview, originalLineText }` and does not write the file. An empty line
+or no recognized modifier returns `{ status: "no_action", reason }`. Variant B, adding
+`InternalsVisibleTo`, is not implemented.
 
 ### Supported declaration forms
 
 The text scan recognizes `private` immediately following any of:
 
-- `let` / `let rec`
+- `let` / `let rec` / `and`
 - `module` / `module rec`
 - `type`
 - `member`
@@ -1030,8 +1061,8 @@ The text scan recognizes `private` immediately following any of:
 
 ### How it works internally
 
-1. Uses FCS to confirm the position at `(line, character)` resolves to a real symbol. This avoids
-   editing inside comments or strings that happen to look like declarations.
+1. Prepares the FCS file context and reads the selected line from the supplied text or source
+   file. An aborted type-check is reported separately; the column does not select or confirm a symbol.
 2. Scans the raw source line via `FindPrivateSpan` for one of the recognized declaration keywords
    followed by ` private`. The state-machine `PositionIsUnsafe` skips:
    - regular string literals (`"..."`)
@@ -1044,10 +1075,9 @@ The text scan recognizes `private` immediately following any of:
 
 ### Caveats
 
-1. **Heuristic-locating, FCS-validating** — the position-to-symbol check is the safety net.
-   Without a resolved symbol at the cursor, the tool returns `no_action` rather than guessing.
-2. **One declaration per call** — multi-cursor / batch use is not supported. Call the tool once
-   per site.
+1. **Text heuristic, not semantic validation.** It finds the first recognized modifier on the
+   selected line. Inspect the edit before applying it, especially if there are multiple declarations.
+2. **One edit per call.** This is not a batch or a multi-cursor operation.
 3. **Does not touch `InternalsVisibleTo`** — exposing internals to a test project still requires
    editing the `.fsproj`. That's Variant B (planned).
 
@@ -1066,16 +1096,17 @@ exact cursor column.
 
 ### How it works internally
 
-1. Reads project options (cached after `set_project`).
+1. Resolves project options using the [source-context rules](#source-context-and-reachability).
 2. Calls `FSharpChecker.ParseAndCheckFileInProject` on the file.
-3. Locates the requested `word` occurrence on the 0-based `line`, then asks FCS for the symbol use.
+3. Considers identifiers on the 0-based `line`, optionally filters them by `word`, and asks FCS for the selected symbol use.
 4. Returns symbol identity, kind, type string, definition range, and documentation when available.
 
 ### Caveats
 
-1. **Project context required** — without `set_project` (or an explicit project path), types are often
-   reported as unresolved or `obj`. Always set the project first.
-2. **File must exist on disk** — this tool reads the file by path.
+1. **Project context affects resolution.** Use the options for the project that compiles the file.
+2. **An unsaved file is supported when the project lists it.** Pass the full `text` buffer; the source
+   need not exist on disk yet. Compiler paths that are not reachable on this host are not rewritten
+   into local paths. A symbol can resolve without a `definitionRange`.
 3. **Input line and occurrence are 0-based** — use `occurrence=0` for the first candidate and `1` for the second. Omitted or negative occurrence requires a unique candidate; multiple matches return `ambiguous_word` with 0-based candidate indices.
 4. **Output coordinates differ by field** — `line` and `candidate`/`candidates` line/columns remain 0-based. `definitionRange` uses 1-based lines and 0-based columns. End columns are exclusive.
 
@@ -1083,6 +1114,30 @@ exact cursor column.
 
 - `find(kind="position")` — exact-position resolution when coordinates are already known.
 - `fcs_signature_help` — overload/parameter info at a call site.
+
+### Source context and reachability
+
+For `fcs_file_outline`, `fcs_symbol_at_word`, and `fcs_signature_help`, nonempty
+`projectOptions` override compiler options derived from `projectPath`. Otherwise an
+explicit `projectPath` is authoritative; fix an invalid path rather than relying on fallback.
+With neither, a selected `.fsproj` supplies options if its **evaluated** source list contains
+the file. This includes linked files outside the project directory and listed files that are
+still unsaved. If the selected project does not own the file, normal file-based discovery still
+applies. A selected solution is not a single file's compiler context: let the tool discover its
+project or pass the compiling `.fsproj` explicitly, especially for a shared linked file.
+A linked `.fsx` listed as a compile item uses the project's references and defines.
+Standalone `.fsx` files can still use script inference; selecting a project does not make
+unlisted scripts part of it. If the selected project cannot be evaluated, a script previously
+known to be a compile item in the options cache reports the failure. Otherwise normal
+discovery can return `optionsSource: "scriptInference"`. That result does not verify project
+defines or references. Pass the owning `.fsproj` explicitly when they matter.
+
+If a new buffer is not in the evaluated compile list, supply the correct absolute path and
+owning `.fsproj`, add the source in the right compilation order if intended, and retry with the
+full `text` buffer. A standalone snippet can instead use `check(scope="snippet")` in a project
+context. Do not assume `text` alone establishes ownership. A missing external declaration range
+is not a location to open; inspect the referenced API with `fcs_referenced_symbols` or the
+NuGet tools rather than guessing a source path.
 
 ---
 
@@ -1132,6 +1187,10 @@ re-fetching the same oversized shape. A page always contains at least one entity
 oversized type is never dropped into an empty page just because it alone exceeds the budget.
 
 ### Caveats
+
+This is the F# declaration surface, not the CLR-exported API. Compile the intended target
+and inspect its assembly metadata when binary compatibility, generated CLR members, or
+C# naming matters.
 
 1. **An entity's member list is never split across pages.** The budget close operates on whole
    entities, so one page never returns half of a type's members.

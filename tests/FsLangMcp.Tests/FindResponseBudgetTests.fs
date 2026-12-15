@@ -930,6 +930,9 @@ let ``final guard preserves bounded deadline results and can bound oversized dea
     |> FindResponseBudget.guardFinalResponse
     |> assertBoundedFinalRecovery
 
+// Unicode pagination fills the real response budget. Keep its fixture out of
+// contention with unrelated tests without changing the deadline or retry rules.
+[<Collection("FsLangMcp find cursor boundary deadline isolation")>]
 type FindResponseBudgetIntegrationTests(fixture: FindBudgetFixture, output: Xunit.Abstractions.ITestOutputHelper) =
     interface IClassFixture<FindBudgetFixture>
 

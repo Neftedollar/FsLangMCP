@@ -2407,6 +2407,8 @@ module internal AnalysisSnapshotKey =
         (aggregate.GetHashAndReset() |> Convert.ToHexString),
         (dependencyAggregate.GetHashAndReset() |> Convert.ToHexString), inputFootprint
 
+    let projectPath (options: FSharpProjectOptions) = normalizeFrom "" options.ProjectFileName
+
     let createWithFootprint options = collect options None
 
     let createWithDependencyKey options =
@@ -3643,10 +3645,13 @@ type internal FcsBridge
     // Every MISS invalidates FCS's project configuration before the original
     // ParseAndCheckProject + GetAllUsesOfAllSymbols path, so FCS cannot serve a stale
     // same-mtime incremental result underneath a correctly missed application cache.
-    // Cleared by ClearAnalysisCaches() (so set_project invalidates it). Sized to the same
-    // solution scale as optionsCache so a whole solution stays warm between sweeps.
+    // A sweep retains the compiler's symbol graph. Bound history per project
+    // path so a stream of edits cannot fill all 50 slots. Keep room for undo;
+    // the full snapshot digest (including options and ProjectId) still gates reuse.
+    let sweepCacheKey options key = AnalysisSnapshotKey.projectPath options, key
+
     let projectUsesCache =
-        BoundedCache<string, FSharpSymbolUse array * FSharpDiagnostic array>(50)
+        BoundedCache<string * string, FSharpSymbolUse array * FSharpDiagnostic array>(50, groupLimit = (2, fst))
 
     // A timed-out GetAllUsesOfAllSymbols call cannot be preempted by FCS once its
     // synchronous walk starts. Keep one shared computation per cache key so retries
@@ -4098,6 +4103,20 @@ type internal FcsBridge
 
     let tryDeclarationRange (symbol: FSharpSymbol) =
         symbol.DeclarationLocation |> Option.map rangeToJson |> Option.defaultValue null
+
+    let tryNavigableDeclarationRange (sourcePath: string) (symbol: FSharpSymbol) =
+        symbol.DeclarationLocation
+        |> Option.filter (fun declaration ->
+            let fileName = declaration.FileName
+
+            // The checked file may be an unsaved buffer. Other files must be
+            // reachable as reported, not made absolute relative to the server.
+            fileName = sourcePath
+            || (not (String.IsNullOrWhiteSpace fileName)
+                && Path.IsPathFullyQualified fileName
+                && File.Exists fileName))
+        |> Option.map rangeToJson
+        |> Option.defaultValue null
 
     let tryReflectionStringProperty propertyName (value: obj) =
         try
@@ -5245,21 +5264,16 @@ type internal FcsBridge
         |> Convert.ToHexString
 
     let missingInputIsReliable (path: string) =
-        let parent = Path.GetDirectoryName path
-
-        if String.IsNullOrWhiteSpace parent then
-            true
-        else
-            try
-                // FileInfo/DirectoryInfo.Exists intentionally collapse access errors
-                // into false. Probe the parent so an unreadable input is not cached as
-                // a stable "missing" sentinel.
-                Directory.EnumerateFileSystemEntries(parent, Path.GetFileName path, SearchOption.TopDirectoryOnly)
-                |> Seq.isEmpty
-            with
-            | :? DirectoryNotFoundException -> true
-            | :? FileNotFoundException -> true
-            | _ -> false
+        // Exists also returns false on access errors. Probe the exact path:
+        // enumerating every ancestor for each absent import is expensive in
+        // large workspaces and shared temp directories. Only absence is stable.
+        try
+            File.GetAttributes(path) |> ignore
+            false
+        with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> true
+        | _ -> false
 
     let captureProjectOptionsInputStamp kind path =
         try
@@ -5590,6 +5604,7 @@ type internal FcsBridge
                                 return Some(fcsOpts, fingerprint, snapshot)
                             | [] -> return None
                         with
+                        | :? ProjectEvaluation.PackageAssetsException as ex -> return raise ex
                         | :? TimeoutException as ex -> return raise ex
                         | :? OperationCanceledException as ex -> return raise ex
                         | ex ->
@@ -5742,12 +5757,14 @@ type internal FcsBridge
             text: string,
             projectPath: string option,
             projectOptions: string list option,
-            ?ensureCanContinue: unit -> unit
+            ?ensureCanContinue: unit -> unit,
+            ?trustedFileBudget: unit -> TimeSpan
         )
         : Task<FSharpProjectOptions * string> =
         task {
             let continuation = ensureCanContinue
             let ensureCanContinue = defaultArg continuation ignore
+            let trusted = trustedFileBudget.IsSome
 
             // This nested waiter represents the entire parent position worker, not
             // its first caller. Do not invent a new deadline or permanently-live
@@ -5803,13 +5820,16 @@ type internal FcsBridge
                     | ex ->
                         match requestedFsproj with
                         | Some _ -> return raise ex
+                        | None when trusted -> return raise ex
                         | None ->
                             // Fall back to script inference with honest labelling.
                             ensureCanContinue ()
                             let sourceText = SourceText.ofString text
 
                             ensureCanContinue ()
-                            let! scriptOptions, _ = checker.GetProjectOptionsFromScript(fullPath, sourceText) |> asTask
+                            let! scriptOptions, _ =
+                                checker.GetProjectOptionsFromScript(fullPath, sourceText, assumeDotNetFramework = false)
+                                |> asTask
                             ensureCanContinue ()
 
                             let discovered =
@@ -5822,19 +5842,116 @@ type internal FcsBridge
                     let scriptKey = $"script::%s{fullPath}"
                     let contentHash = scriptSourceHash text
 
+                    // The SDK policy can change without any edit to the file.
+                    // This is only the no-project path: a linked source must
+                    // keep using its owning project's SDK, not its own folder.
+                    if trusted then
+                        SdkPreflight.ensure [ Path.GetDirectoryName(fullPath) ]
+
                     match optionsCache.TryGet(scriptKey) with
-                    | Some cached when cached.ScriptSourceHash = Some contentHash ->
+                    | Some cached when not trusted && cached.ScriptSourceHash = Some contentHash ->
                         return cached.Options, cached.Source
                     | _ ->
                         let sourceText = SourceText.ofString text
                         ensureCanContinue ()
-                        let! scriptOptions, _ = checker.GetProjectOptionsFromScript(fullPath, sourceText) |> asTask
+                        let sdkUnavailable () =
+                            invalidOp "Could not resolve the .NET SDK for this file. Check global.json and run dotnet --version in the file's directory."
+                        let! sdkDirectory =
+                            task {
+                                match trustedFileBudget with
+                                | None -> return None
+                                | Some remaining ->
+                                    let ensureTime () =
+                                        if remaining () <= TimeSpan.Zero then
+                                            raise (TimeoutException())
+                                    ensureTime ()
+                                    let! directory = ScriptChecking.tryResolveSdkDirectory fullPath remaining ensureTime
+                                    if directory.IsNone then sdkUnavailable ()
+                                    return directory
+                            }
+                        // On .NET, FCS's default Framework references can leave even
+                        // FSharp.Core types unresolved (FS1108 on a cold check).
+                        let! scriptOptions, resolutionDiagnostics =
+                            checker.GetProjectOptionsFromScript(
+                                fullPath, sourceText, assumeDotNetFramework = false, ?sdkDirOverride = sdkDirectory
+                            )
+                            |> asTask
                         ensureCanContinue ()
+                        if trusted && (resolutionDiagnostics |> List.exists (fun d -> d.ErrorNumber = 3384)) then
+                            sdkUnavailable ()
+
                         optionsCache.Set(
                             scriptKey,
                             makeOptionsCacheEntry scriptOptions "scriptInference" None (Some contentHash) None
                         )
                         return scriptOptions, "scriptInference"
+        }
+
+    /// The selected project is only a default for these three interactive file
+    /// tools. Use the same evaluated options to test ownership and to check the
+    /// file: an XML Include or a directory match is not proof of membership.
+    member private this.ResolveFileToolOptions
+        (
+            path: string,
+            text: string,
+            projectPath: string option,
+            projectOptions: string list option,
+            selectedProject: string * CancellationToken
+        ) : Task<FSharpProjectOptions * string> =
+        task {
+            let selectedPath, ct = selectedProject
+            let hasCommandLineOptions = projectOptions |> Option.exists (fun options -> not options.IsEmpty)
+
+            ct.ThrowIfCancellationRequested()
+
+            let! ownedOptions =
+                task {
+                    // Even .fsx files can be Compile items. Only fall back to
+                    // script inference when the selected project doesn't own one.
+                    match projectPath, hasCommandLineOptions with
+                    | None, false ->
+                        match explicitFsproj (Some selectedPath) with
+                        | None -> return None
+                        | Some fsproj ->
+                            let ownsFile (entry: ProjectOptionsCacheEntry) =
+                                let comparison =
+                                    if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase
+                                    else StringComparison.Ordinal
+                                entry.Options.SourceFiles
+                                |> Array.exists (fun file -> String.Equals(normalizePath file, path, comparison))
+
+                            try
+                                use waiter =
+                                    this.AcquireFsprojEntryWithinBudget(
+                                        fsproj, None, callerIsNeeded = (fun () -> not ct.IsCancellationRequested)
+                                    )
+                                let operation = waiter.Operation
+                                observeFault operation
+                                let! entry, _ = operation.WaitAsync(ct)
+                                return if ownsFile entry then Some(entry.Options, entry.Source) else None
+                            with
+                            | :? OperationCanceledException as ex -> return raise ex
+                            | ex when String.Equals(Path.GetExtension(path), ".fsx", StringComparison.OrdinalIgnoreCase) ->
+                                // A failed optional probe must not block a standalone
+                                // script. Prior membership can veto a downgrade but
+                                // must never supply stale compiler options.
+                                if optionsCache.TryGet(makeFsprojOptionsCacheKey fsproj) |> Option.exists ownsFile then
+                                    return raise ex
+                                else
+                                    return None
+                            | :? TimeoutException as ex -> return raise ex
+                            | _ ->
+                                // This probe is optional. Explicit project failures
+                                // still go through the original resolver unchanged.
+                                return None
+                    | _ -> return None // Explicit inputs use the original resolver.
+                }
+
+            ct.ThrowIfCancellationRequested()
+
+            match ownedOptions with
+            | Some context -> return context
+            | None -> return! this.ResolveProjectOptions(path, text, projectPath, projectOptions)
         }
 
     member private this.PrepareCheckContextCore
@@ -5844,7 +5961,8 @@ type internal FcsBridge
             projectPath: string option,
             projectOptions: string list option,
             resolvedOptions: (FSharpProjectOptions * string) option,
-            ensureCanContinue: unit -> unit
+            ensureCanContinue: unit -> unit,
+            ?selectedProject: string * CancellationToken
         ) : Task<
                 string * string * string * FSharpProjectOptions * FSharpParseFileResults * FSharpCheckFileResults option
              >
@@ -5857,9 +5975,11 @@ type internal FcsBridge
             ensureCanContinue ()
 
             let! options, optionsSource =
-                match resolvedOptions with
-                | Some context -> Task.FromResult context
-                | None ->
+                match resolvedOptions, selectedProject with
+                | Some context, _ -> Task.FromResult context
+                | None, Some selected ->
+                    this.ResolveFileToolOptions(fullPath, source, projectPath, projectOptions, selected)
+                | None, None ->
                     this.ResolveProjectOptions(
                         fullPath, source, projectPath, projectOptions, ensureCanContinue = ensureCanContinue
                     )
@@ -6246,7 +6366,8 @@ type internal FcsBridge
         (
             args: FcsFileOutlineArgs,
             resolvedOptions: (FSharpProjectOptions * string) option,
-            ensureCanContinue: unit -> unit
+            ensureCanContinue: unit -> unit,
+            ?selectedProject: string * CancellationToken
         ) : Task<JsonNode> =
         task {
             match validateSourcePath "fcs_file_outline" args.text args.path with
@@ -6260,7 +6381,8 @@ type internal FcsBridge
                         args.projectPath,
                         args.projectOptions,
                         resolvedOptions,
-                        ensureCanContinue
+                        ensureCanContinue,
+                        ?selectedProject = selectedProject
                     )
 
                 ensureCanContinue ()
@@ -6645,8 +6767,8 @@ type internal FcsBridge
                         return response :> JsonNode
         }
 
-    member this.FileOutline(args: FcsFileOutlineArgs) : Task<JsonNode> =
-        this.FileOutlineCore(args, None, ignore)
+    member this.FileOutline(args: FcsFileOutlineArgs, ?selectedProject: string * CancellationToken) : Task<JsonNode> =
+        this.FileOutlineCore(args, None, ignore, ?selectedProject = selectedProject)
 
     member this.ProjectSymbolUses(args: FcsProjectSymbolUsesArgs) : Task<JsonNode> =
         task {
@@ -7588,7 +7710,8 @@ type internal FcsBridge
         (usesKey: string, options: FSharpProjectOptions, ?observeCache: bool -> unit, ?canPublish: FSharpDiagnostic array -> bool)
         : Task<FSharpSymbolUse array * FSharpDiagnostic array> =
         task {
-            match projectUsesCache.TryGet(usesKey) with
+            let cacheKey = sweepCacheKey options usesKey
+            match projectUsesCache.TryGet(cacheKey) with
             | Some cached ->
                 observeCache |> Option.iter (fun observe -> observe true)
                 return cached
@@ -7653,7 +7776,7 @@ type internal FcsBridge
                                                                 if Volatile.Read(&projectUsesCacheGeneration) = generation then
                                                                     if stable then
                                                                         if canPublish |> Option.forall (fun allow -> allow (snd value)) then
-                                                                            projectUsesCache.Set(usesKey, value)
+                                                                            projectUsesCache.Set(cacheKey, value)
                                                                     else
                                                                         let identity = analysisProjectIdentity options
                                                                         lastAnalysisSnapshotByProject.Remove(identity) |> ignore
@@ -7712,7 +7835,7 @@ type internal FcsBridge
                                     this.ProjectSweepUsesActual(
                                         key, options, canPublish = fun diagnostics -> live () && noErrors diagnostics)
                                 let! _, diagnostics = actual.WaitAsync(token)
-                                if live () && noErrors diagnostics && projectUsesCache.TryGet(key).IsSome then
+                                if live () && noErrors diagnostics && projectUsesCache.TryGet(sweepCacheKey options key).IsSome then
                                     warmed <- warmed + 1
                     with
                     | :? OperationCanceledException when token.IsCancellationRequested -> ()
@@ -12812,8 +12935,10 @@ type internal FcsBridge
                             task {
                                 let source = File.ReadAllText(fullPath)
                                 let sourceText = SourceText.ofString source
+                                // Once we discover a project, script inference cannot
+                                // certify its references, defines or compile order.
                                 let! projectOptions, optionsSource =
-                                    this.ResolveProjectOptions(fullPath, source, args.projectPath, None)
+                                    this.ResolveProjectOptions(fullPath, source, args.projectPath, None, trustedFileBudget = remainingCheckBudget)
 
                                 let projectResultsKey = analysisSnapshotKey projectOptions
                                 projectResultsCache.TryRemove(projectResultsKey) |> ignore
@@ -12942,6 +13067,8 @@ type internal FcsBridge
                             try
                                 return! runTrustedFileCheck ()
                             with
+                            | SdkPreflight.SdkPinUnsatisfiable failure ->
+                                return blockedTrustedFile (CheckSdkNotFound failure)
                             | :? OperationCanceledException as cancelled ->
                                 return blockedTrustedFile (CheckCancelled cancelled.Message)
                             | :? TimeoutException ->
@@ -13805,14 +13932,17 @@ type internal FcsBridge
                     this.BuildMakeInternalVisibleResult(path, args, source, checkResults)
         }
 
-    member this.SymbolAtWord(args: FcsSymbolAtWordArgs) : Task<JsonNode> =
+    member this.SymbolAtWord(args: FcsSymbolAtWordArgs, ?selectedProject: string * CancellationToken) : Task<JsonNode> =
         task {
             match validateSourcePath "fcs_symbol_at_word" args.text args.path with
             | Some err -> return err
             | None ->
 
             let! path, source, optionsSource, _, _, checkedResults =
-                this.PrepareCheckContext(args.path, args.text, args.projectPath, args.projectOptions)
+                this.PrepareCheckContextCore(
+                    args.path, args.text, args.projectPath, args.projectOptions, None, ignore,
+                    ?selectedProject = selectedProject
+                )
 
             match checkedResults with
             | None -> return jobj [ "status", jstr "aborted"; "message", jstr "Type checking was aborted." ] :> JsonNode
@@ -13949,7 +14079,7 @@ type internal FcsBridge
                                           "fullName", jstrOrNull symbolUse.Symbol.FullName
                                           "kind", jstr (symbolKind symbolUse.Symbol)
                                           "typeString", jstr (if String.IsNullOrWhiteSpace(typeString) then symbolTypeString symbolUse.Symbol else typeString)
-                                          "definitionRange", tryDeclarationRange symbolUse.Symbol
+                                          "definitionRange", tryNavigableDeclarationRange path symbolUse.Symbol
                                           "documentation", documentation ]
                                     :> JsonNode
         }
@@ -15189,13 +15319,19 @@ type internal FcsBridge
             let metadataResolvers =
                 System.Collections.Generic.Dictionary<
                     string,
-                    (string -> string -> MemberMetadata option) option
+                    (string -> string -> string -> MemberMetadata option) option
                  >(
                     if OperatingSystem.IsWindows() then
                         StringComparer.OrdinalIgnoreCase
                     else
                         StringComparer.Ordinal
                 )
+
+            let memberXmlDocSignature (m: FSharpMemberOrFunctionOrValue) =
+                try
+                    m.XmlDocSig |> Option.ofObj |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                with _ ->
+                    None
 
             let exactMemberMetadata (m: FSharpMemberOrFunctionOrValue) =
                 try
@@ -15241,6 +15377,8 @@ type internal FcsBridge
                             |> List.filter (String.IsNullOrWhiteSpace >> not)
                             |> List.distinct
 
+                        let xmlDocSignature = memberXmlDocSignature m |> Option.defaultValue ""
+
                         candidateAssemblyPaths assemblyPath
                         |> Array.tryPick (fun candidatePath ->
                             let resolver =
@@ -15255,7 +15393,7 @@ type internal FcsBridge
                             |> Option.bind (fun resolve ->
                                 declaringTypeNames
                                 |> List.tryPick (fun typeName ->
-                                    memberNames |> List.tryPick (resolve typeName))))
+                                    memberNames |> List.tryPick (resolve xmlDocSignature typeName))))
                 with _ ->
                     None
 
@@ -15309,7 +15447,7 @@ type internal FcsBridge
                                     false
 
                             if passesMemberAccessibility m && not isAccessor then
-                                yield referencedMemberToJson (exactMemberMetadata m) m
+                                yield Some m, referencedMemberToJson (exactMemberMetadata m) m
 
                         // Record / struct / class fields. Public fields and consts on a
                         // reference-type CLASS (C# class fields, F# `val`) are exposed ONLY
@@ -15331,7 +15469,7 @@ type internal FcsBridge
 
                                 for f in entity.FSharpFields do
                                     if passesFieldAccessibility f && not (isBackingField f) then
-                                        yield referencedFieldToJson f
+                                        yield None, referencedFieldToJson f
                         with _ ->
                             ()
 
@@ -15340,26 +15478,62 @@ type internal FcsBridge
                             if entity.IsFSharpUnion then
                                 for uc in entity.UnionCases do
                                     if passesUnionCaseAccessibility uc then
-                                        yield referencedUnionCaseToJson uc
+                                        yield None, referencedUnionCaseToJson uc
                         with _ ->
                             ()
                 }
                 |> Seq.toArray
 
-            // FCS can surface the same logical member twice (e.g. a property and its
-            // compiler-generated accessor) that render to an identical row — collapse those.
-            let dedupedMembers =
-                allMembers
-                |> Array.distinctBy (fun (node: JsonNode) ->
-                    let field (name: string) =
-                        try
-                            match node[name] with
-                            | null -> ""
-                            | v -> v.GetValue<string>()
-                        with _ ->
-                            ""
+            let displayKey (node: JsonNode) =
+                let field (name: string) =
+                    match node[name] |> Option.ofObj with
+                    | Some value -> value.GetValue<string>()
+                    | None -> ""
 
-                    field "name", field "kind", field "signature")
+                field "name", field "kind", field "signature"
+
+            // Rendered types may omit generic arguments. Prefer compiler identity
+            // so distinct overloads survive while duplicate reference paths collapse.
+            let distinctRows =
+                allMembers
+                |> Array.distinctBy (fun (memberSymbol, node) ->
+                    let identity =
+                        memberSymbol
+                        |> Option.bind (fun m ->
+                            memberXmlDocSignature m
+                            |> Option.map (fun id -> m.Assembly.SimpleName, id))
+                    let genericArity =
+                        match node["genericParameters"] with
+                        | :? JsonArray as parameters -> parameters.Count
+                        | _ -> 0 // Fields, union cases and non-generic members have no parameters.
+
+                    // XML IDs erase some CLR distinctions (e.g. return-only
+                    // overloads), so do not discard the existing row key either.
+                    identity, displayKey node, genericArity)
+
+            let displayCounts =
+                distinctRows
+                |> Array.countBy (fun (_, node) -> displayKey node)
+                |> Map.ofArray
+
+            let dedupedMembers =
+                distinctRows
+                |> Array.map (fun (memberSymbol, node) ->
+                    match memberSymbol with
+                    | Some m when displayCounts[displayKey node] > 1 ->
+                        // Keep existing signatures unchanged except for collisions
+                        // where BasicQualifiedName erases generic instance arguments.
+                        let preciseTypeName (typ: FSharpType) =
+                            match typ.BasicQualifiedName with
+                            | Some name when name.Contains('`') && typ.GenericArguments.Count > 0 ->
+                                typ.Format(FSharpDisplayContext.Empty)
+                            | Some name -> name // Preserve the ordinary BasicQualifiedName formatting.
+                            | None -> typ.Format(FSharpDisplayContext.Empty)
+
+                        node["signature"] <- jstr (memberSignatureWith preciseTypeName m)
+                    | _ -> () // Fields/cases and non-colliding member rows retain their existing shape.
+
+                    node)
 
             let pageEntries =
                 dedupedMembers
@@ -16256,27 +16430,22 @@ type internal FcsBridge
     member private _.BuildSignatureHelpResult
         (
             path: string,
-            source: string,
+            source: ISourceText,
             optionsSource: string,
             args: FcsSignatureHelpArgs,
+            callSite: Position,
+            parseResults: FSharpParseFileResults,
             checkedResults: FSharpCheckFileResults option
         ) : JsonNode =
         match checkedResults with
         | None -> jobj [ "status", jstr "aborted"; "message", jstr "Type checking was aborted." ] :> JsonNode
         | Some checkResults ->
-            // FCS uses 1-based lines; assume input is 0-based (LSP convention)
-            let fcsLine = args.line + 1
-            let fcsCol = args.character
-
-            let lines = source.Split('\n')
-
-            let lineText =
-                if fcsLine - 1 < lines.Length then
-                    lines[fcsLine - 1].TrimEnd('\r')
-                else
-                    ""
-
-            let methodsOpt = checkResults.GetMethodsAsSymbols(fcsLine, fcsCol, lineText, [])
+            let methodsOpt =
+                parseResults.FindParameterLocations(callSite)
+                |> Option.bind (fun parameters ->
+                    let calleeEnd = parameters.LongIdEndLocation
+                    let calleeLine = source.GetLineString(calleeEnd.Line - 1)
+                    checkResults.GetMethodsAsSymbols(calleeEnd.Line, calleeEnd.Column, calleeLine, parameters.LongId))
 
             let overloads =
                 match methodsOpt with
@@ -16346,16 +16515,64 @@ type internal FcsBridge
                       "overloads", JsonArray(overloads) :> JsonNode ]
                 :> JsonNode
 
-    member this.SignatureHelp(args: FcsSignatureHelpArgs) : Task<JsonNode> =
+    member this.SignatureHelp(args: FcsSignatureHelpArgs, ?selectedProject: string * CancellationToken) : Task<JsonNode> =
         task {
             match validateSourcePath "fcs_signature_help" args.text args.path with
             | Some err -> return err
             | None ->
+                let path = normalizePath args.path
+                let text = args.text |> Option.defaultWith (fun () -> File.ReadAllText(path))
+                let source = SourceText.ofString text
 
-            let! path, source, optionsSource, _, _, checkedResults =
-                this.PrepareCheckContext(args.path, args.text, args.projectPath, args.projectOptions)
+                let invalidPosition message =
+                    jobj
+                        [ "status", jstr "invalid_args"
+                          "message", jstr message
+                          "file", jstr path
+                          "line", jint args.line
+                          "character", jint args.character ]
+                    :> JsonNode
 
-            return this.BuildSignatureHelpResult(path, source, optionsSource, args, checkedResults)
+                let lineCount = source.GetLineCount()
+
+                // An empty buffer has one valid LSP position even if FCS reports zero lines.
+                if args.line < 0 || args.line >= max 1 lineCount then
+                    return invalidPosition "line must be a zero-based line in the source."
+                else
+                    let lineText = if lineCount = 0 then "" else source.GetLineString(args.line)
+
+                    if args.character < 0 || args.character > lineText.Length then
+                        return invalidPosition "character must be a zero-based UTF-16 offset in the source line."
+                    else
+                        // Enter the argument list before asking FCS: at an inner call's `(`,
+                        // the unadjusted position can still resolve to the outer call.
+                        let column =
+                            if args.character < lineText.Length && lineText[args.character] = '(' then
+                                args.character + 1
+                            else
+                                args.character
+
+                        let callSite = Position.mkPos (args.line + 1) column
+
+                        let! options, optionsSource =
+                            match selectedProject with
+                            | Some selected ->
+                                this.ResolveFileToolOptions(path, text, args.projectPath, args.projectOptions, selected)
+                            | None -> this.ResolveProjectOptions(path, text, args.projectPath, args.projectOptions)
+
+                        // Use the parse result returned alongside the type-check of this exact buffer.
+                        let! parseResults, checkAnswer =
+                            checker.ParseAndCheckFileInProject(path, 0, source, options) |> asTask
+
+                        let checkedResults =
+                            match checkAnswer with
+                            | FSharpCheckFileAnswer.Succeeded results -> Some results
+                            | FSharpCheckFileAnswer.Aborted -> None
+
+                        return
+                            this.BuildSignatureHelpResult(
+                                path, source, optionsSource, args, callSite, parseResults, checkedResults
+                            )
         }
 
     // ─── fcs_suggest_open (#67) ──────────────────────────────────────────────────
@@ -18416,70 +18633,80 @@ type internal FcsBridge
     // CLI run. Returned via Task.FromResult like the other synchronous tools
     // (fsharp_project_inspect / fsharp_runtime_status) — a `task {}` with no `let!`/`do!`
     // would not statically compile to a resumable state machine (FS3511 under Release).
-    member _.AnalyzerDiagnostics(args: FcsAnalyzerDiagnosticsArgs) : Task<JsonNode> =
+    member internal _.AnalyzerDiagnosticsUsing
+        (args: FcsAnalyzerDiagnosticsArgs, disabled: bool, runProcess: AnalyzerDiagnostics.RunProcess)
+        : JsonNode =
         let invalidArgs (message: string) : JsonNode =
             jobj [ "status", jstr "invalid_args"; "message", jstr message ] :> JsonNode
 
-        let result: JsonNode =
-            match
-                args.projectPath
-                |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                |> Option.map normalizePath
-            with
-            | None ->
-                invalidArgs
-                    "fcs_analyzer_diagnostics needs a project context: pass projectPath (.fsproj/.sln/.slnx) or call set_project first."
-            | Some target ->
-                let projects = SolutionParsing.listProjects target
+        match
+            args.projectPath
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+            |> Option.map normalizePath
+        with
+        | None ->
+            invalidArgs
+                "fcs_analyzer_diagnostics needs a project context: pass projectPath (.fsproj/.sln/.slnx) or call set_project first."
+        | Some _ when not (AnalyzerDiagnostics.isSupportedSeverity args.severity) ->
+            invalidArgs "fcs_analyzer_diagnostics severity must be error, warning (warn), info (information), or hint."
+        | Some target ->
+            let projects = SolutionParsing.discoverProjects target
 
-                if projects.Length = 0 then
-                    invalidArgs $"fcs_analyzer_diagnostics could not resolve any .fsproj from: {target}"
-                else
-                    // Detect analyzer config across every resolved project; union the packages.
-                    let configs =
-                        projects
-                        |> Array.choose (fun p ->
-                            match ProjectHealth.detectAnalyzerConfig p with
-                            | Ok cfg -> Some(p, cfg)
-                            | Error _ -> None)
+            if projects.Length = 0 then
+                invalidArgs $"fcs_analyzer_diagnostics could not resolve any .fsproj from: {target}"
+            else
+                let configuredProjects = ResizeArray<string * ProjectHealth.AnalyzerConfig>()
+                let configErrors = ResizeArray<string>()
 
-                    let configured = configs |> Array.exists (fun (_, c) -> c.Configured)
+                for project in projects do
+                    let path = SolutionParsing.projectPath project
 
-                    let packagesJson =
-                        configs
-                        |> Array.collect (fun (_, c) -> c.Packages |> List.toArray)
-                        |> Array.distinctBy (fun p -> p.PackageId)
-                        |> Array.map ProjectHealth.analyzerPackageInfoToJson
+                    if SolutionParsing.isMissing project then
+                        configErrors.Add($"{path}: declared project file is missing")
+                    else
+                        match ProjectHealth.detectAnalyzerConfig path with
+                        | Ok config when config.Configured -> configuredProjects.Add(path, config)
+                        | Ok _ -> () // An unconfigured project must not be passed to the CLI.
+                        | Error reason -> configErrors.Add($"{path}: {reason}")
 
-                    if not configured then
+                if configuredProjects.Count = 0 then
+                    if configErrors.Count = 0 then
                         AnalyzerDiagnostics.noAnalyzersResponse ()
                     else
-                        match AnalyzerDiagnostics.detectRunner () with
-                        | None -> AnalyzerDiagnostics.configuredNotRunResponse packagesJson
-                        | Some command ->
-                            // Run the CLI only on projects that ACTUALLY have analyzers
-                            // configured (#100 review): including Configured=false projects
-                            // burned one CLI invocation each and let an analyzer-less project's
-                            // run error flip a genuinely-clean configured project to run_failed.
-                            let collected = ResizeArray<AnalyzerDiagnostics.AnalyzerDiagnostic>()
-                            let runErrors = ResizeArray<string>()
+                        let details = String.concat "; " configErrors
+                        invalidArgs $"Could not determine analyzer configuration: {details}"
+                else
+                    let packagesJson =
+                        configuredProjects
+                        |> Seq.collect (fun (_, config) -> config.Packages)
+                        |> Seq.distinctBy (fun package -> package.PackageId)
+                        |> Seq.map ProjectHealth.analyzerPackageInfoToJson
+                        |> Seq.toArray
 
-                            for projectPath, cfg in configs do
-                                if cfg.Configured then
-                                    match AnalyzerDiagnostics.runAnalyzers command projectPath with
-                                    | Ok sarif -> collected.AddRange(AnalyzerDiagnostics.parseSarif sarif)
-                                    | Error e -> runErrors.Add e
+                    match AnalyzerDiagnostics.detectRunner runProcess disabled with
+                    | None -> AnalyzerDiagnostics.configuredNotRunResponse packagesJson disabled (List.ofSeq configErrors)
+                    | Some command ->
+                        let collected = ResizeArray<AnalyzerDiagnostics.AnalyzerDiagnostic>()
+                        let runErrors = ResizeArray<string>(configErrors)
 
-                            if collected.Count = 0 && runErrors.Count > 0 then
-                                AnalyzerDiagnostics.runFailedResponse packagesJson (String.concat "; " runErrors)
-                            else
-                                let maxResults =
-                                    args.maxResults |> Option.defaultValue 200 |> max 1 |> min 1000
+                        for path, _ in configuredProjects do
+                            match AnalyzerDiagnostics.runAnalyzers runProcess command path with
+                            | Ok findings -> collected.AddRange(findings)
+                            | Error reason -> runErrors.Add($"{path}: {reason}")
 
-                                AnalyzerDiagnostics.okResponse
-                                    packagesJson
-                                    (List.ofSeq collected)
-                                    args.severity
-                                    maxResults
+                        let findings = List.ofSeq collected
+                        let maxResults = args.maxResults |> Option.defaultValue 200 |> max 1 |> min 1000
 
+                        if runErrors.Count = 0 then
+                            AnalyzerDiagnostics.okResponse packagesJson findings args.severity maxResults
+                        else
+                            AnalyzerDiagnostics.runFailedResponse
+                                packagesJson
+                                (String.concat "; " runErrors)
+                                findings
+                                args.severity
+                                maxResults
+
+    member this.AnalyzerDiagnostics(args: FcsAnalyzerDiagnosticsArgs) : Task<JsonNode> =
+        let result = this.AnalyzerDiagnosticsUsing(args, AnalyzerDiagnostics.runIsDisabled (), ProcessRunner.run)
         Task.FromResult result

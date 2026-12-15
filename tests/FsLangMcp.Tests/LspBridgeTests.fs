@@ -87,6 +87,263 @@ let private fakeFsacScriptWithSlowFormatting (markerPath: string) (delayMillisec
 
     fakeFsacScript.Replace(responseLine, slowResponse)
 
+let private withWorkspaceLoadRecorder (test: string -> FsAutoCompleteBridge -> Task) : Task =
+    task {
+        let root = Directory.CreateTempSubdirectory("fslangmcp_workspace_load_").FullName
+        let scriptPath = Path.Combine(root, "fake-fsac.fsx")
+        let rootLiteral = JsonSerializer.Serialize(root)
+        let requestLine = "        let methodName = root.GetProperty(\"method\").GetString()"
+        let finishedNotification =
+            JsonSerializer.Serialize("""{"jsonrpc":"2.0","method":"fsharp/notifyWorkspace","params":{"status":"finished"}}""")
+
+        let recorder =
+            $"""{requestLine}
+        let capture name =
+            let path = System.IO.Path.Combine({rootLiteral}, name)
+            System.IO.File.WriteAllText(path, root.GetProperty("params").GetRawText())
+        if methodName = "initialize" then capture "initialize.json"
+        if methodName = "fsharp/workspaceLoad" then
+            capture "workspace-load.json"
+            let notification = {finishedNotification}
+            Console.Out.Write("Content-Length: " + string notification.Length + "\r\n\r\n" + notification)
+            Console.Out.Flush()
+"""
+
+        let workspaceBefore = Environment.GetEnvironmentVariable("FSA_WORKSPACE_ROOT")
+        let projectBefore = Environment.GetEnvironmentVariable("FSA_PROJECT_PATH")
+
+        try
+            Environment.SetEnvironmentVariable("FSA_WORKSPACE_ROOT", root)
+            File.WriteAllText(scriptPath, fakeFsacScript.Replace(requestLine, recorder))
+
+            use bridge =
+                new FsAutoCompleteBridge(
+                    startupTimeoutOverride = TimeSpan.FromSeconds(10.0),
+                    fsacCommandOverride = "dotnet",
+                    fsacArgsOverride = [ "fsi"; "--exec"; scriptPath ],
+                    evaluatedSourceFilesProvider = (fun _ -> Task.FromResult(Ok [||]))
+                )
+
+            do! test root bridge
+        finally
+            Environment.SetEnvironmentVariable("FSA_WORKSPACE_ROOT", workspaceBefore)
+            Environment.SetEnvironmentVariable("FSA_PROJECT_PATH", projectBefore)
+            Directory.Delete(root, true)
+    }
+
+let private selectWorkspace (bridge: FsAutoCompleteBridge) path restart =
+    bridge.SetProject(
+        { projectPath = path
+          workspacePath = None
+          restartLsp = Some restart }
+    )
+
+let private workspaceLoadCapture root = Path.Combine(root, "workspace-load.json")
+
+let private assertWorkspaceInitialize root expectedAutomatic =
+    let initialize = File.ReadAllText(Path.Combine(root, "initialize.json")) |> jsonElement
+    Assert.Equal(Uri(root).AbsoluteUri, initialize.GetProperty("rootUri").GetString())
+    Assert.Equal(expectedAutomatic, initialize.GetProperty("initializationOptions").GetProperty("AutomaticWorkspaceInit").GetBoolean())
+
+let private assertWorkspaceLoad root (expected: string array) =
+    let request = File.ReadAllText(workspaceLoadCapture root) |> jsonElement
+
+    for key in [ "TextDocuments"; "textDocuments" ] do
+        let uris =
+            request.GetProperty(key).EnumerateArray()
+            |> Seq.map (fun document -> document.GetProperty("uri").GetString())
+            |> Seq.toArray
+
+        Assert.Equal<string>(expected, uris)
+
+[<Theory>]
+[<InlineData("slnx", true)>]
+[<InlineData("sln", false)>]
+let ``Solution workspace load sends the member F# project URIs`` (format: string) (startImmediately: bool) : Task =
+    withWorkspaceLoadRecorder (fun root bridge -> task {
+        let app = Path.Combine(root, "App with spaces", "App.fsproj")
+        let domain = Path.Combine(root, "Domain.fsproj")
+        let solution = Path.Combine(root, $"Quickstart.{format}")
+        Directory.CreateDirectory(Path.GetDirectoryName(app)) |> ignore
+        File.WriteAllText(app, "<Project />")
+        File.WriteAllText(domain, "<Project />")
+        File.WriteAllText(Path.Combine(root, "Other.csproj"), "<Project />")
+
+        let content =
+            if format = "slnx" then
+                """<Solution>
+  <Project Path="App with spaces/App.fsproj" />
+  <Project Path="Domain.fsproj" />
+  <Project Path="Other.csproj" />
+  <Project Path="Missing.fsproj" />
+</Solution>"""
+            else
+                """Microsoft Visual Studio Solution File, Format Version 12.00
+Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "App", "App with spaces\App.fsproj", "{F0000000-0000-0000-0000-000000000001}"
+EndProject
+Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "Domain", "Domain.fsproj", "{F0000000-0000-0000-0000-000000000002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Other", "Other.csproj", "{F0000000-0000-0000-0000-000000000003}"
+EndProject
+Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "Missing", "Missing.fsproj", "{F0000000-0000-0000-0000-000000000004}"
+EndProject"""
+
+        File.WriteAllText(solution, content)
+        let expected = [| Uri(app).AbsoluteUri; Uri(domain).AbsoluteUri |]
+
+        let! selected = selectWorkspace bridge solution startImmediately
+        let result = selected["result"]
+        Assert.Equal("ok", selected["status"].GetValue<string>())
+        Assert.Equal(solution, result["projectPath"].GetValue<string>())
+        Assert.Equal(root, result["workspaceRoot"].GetValue<string>())
+        Assert.Equal<string>([| app; domain |], bridge.LoadedProjects)
+
+        if not startImmediately then
+            Assert.False(File.Exists(workspaceLoadCapture root))
+            let! _ = bridge.WorkspaceSymbol({ query = "Order" })
+            ()
+
+        assertWorkspaceInitialize root false
+        assertWorkspaceLoad root expected
+
+        File.Delete(workspaceLoadCapture root)
+        let! restarted = selectWorkspace bridge solution true
+        let restartedResult = restarted["result"]
+        Assert.True(restartedResult["lspReplacedExistingProcess"].GetValue<bool>())
+        assertWorkspaceLoad root expected
+    })
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Live solution cannot reselect changed members without restarting FSAC`` (missingOnly: bool) : Task =
+    withWorkspaceLoadRecorder (fun root bridge -> task {
+        let app = Path.Combine(root, "App.fsproj")
+        let domain = Path.Combine(root, "Domain.fsproj")
+        let solution = Path.Combine(root, "Workspace.slnx")
+        let writeMember memberName =
+            File.WriteAllText(solution, $"<Solution><Project Path=\"{memberName}.fsproj\" /></Solution>")
+
+        let assertReady (response: JsonNode) =
+            let result = response["result"]
+            let readiness = result["readiness"]
+            Assert.True(readiness["lsp"].GetValue<bool>(), response.ToJsonString())
+
+        File.WriteAllText(app, "<Project />")
+        File.WriteAllText(domain, "<Project />")
+        writeMember "App"
+
+        let! initial = selectWorkspace bridge solution true
+        Assert.Equal("ok", initial["status"].GetValue<string>())
+        assertReady initial
+        Assert.Equal<string>([| app |], bridge.LoadedProjects)
+        let generation = bridge.SessionGeneration
+        let pid = bridge.FsacProcess.Value.Id
+        let mutable invalidations = 0
+        let reselect () =
+            bridge.SetProjectWithAnalysisInvalidation(
+                { projectPath = solution; workspacePath = None; restartLsp = Some false },
+                (fun () -> invalidations <- invalidations + 1)
+            )
+
+        let! unchanged = reselect ()
+        Assert.Equal("ok", unchanged["status"].GetValue<string>())
+        assertReady unchanged
+        Assert.Equal(generation, bridge.SessionGeneration)
+        Assert.Equal(pid, bridge.FsacProcess.Value.Id)
+
+        writeMember (if missingOnly then "Missing" else "Domain")
+        let! rejected = reselect ()
+        Assert.Equal("restart_required", rejected["status"].GetValue<string>())
+        Assert.Equal(solution, rejected["activeProjectPath"].GetValue<string>())
+        Assert.Equal(root, rejected["activeWorkspaceRoot"].GetValue<string>())
+        Assert.Equal(generation, bridge.SessionGeneration)
+        Assert.Equal(pid, bridge.FsacProcess.Value.Id)
+        Assert.Equal(0, invalidations)
+        Assert.Equal<string>([| app |], bridge.LoadedProjects)
+        assertWorkspaceLoad root [| Uri(app).AbsoluteUri |]
+
+        if missingOnly then
+            let! noExistingProject = selectWorkspace bridge solution true
+            Assert.Equal("invalid_args", noExistingProject["status"].GetValue<string>())
+            Assert.Equal(generation, bridge.SessionGeneration)
+            Assert.Equal<string>([| app |], bridge.LoadedProjects)
+            writeMember "Domain"
+
+        let! restarted = selectWorkspace bridge solution true
+        Assert.Equal("ok", restarted["status"].GetValue<string>())
+        let restartedResult = restarted["result"]
+        Assert.True(restartedResult["lspReplacedExistingProcess"].GetValue<bool>())
+        assertReady restarted
+        Assert.NotEqual(generation, bridge.SessionGeneration)
+        Assert.Equal<string>([| domain |], bridge.LoadedProjects)
+        assertWorkspaceLoad root [| Uri(domain).AbsoluteUri |]
+    })
+
+[<Fact>]
+let ``Workspace startup preserves automatic discovery and standalone F# project loading`` () : Task =
+    withWorkspaceLoadRecorder (fun root bridge -> task {
+        let! unselected = bridge.WorkspaceSymbol({ query = "Order" })
+        Assert.Equal("context_mismatch", unselected["status"].GetValue<string>())
+        Assert.True(bridge.FsacProcess.IsNone)
+        Assert.False(File.Exists(workspaceLoadCapture root))
+
+        let! directory = selectWorkspace bridge root false
+        Assert.Equal("ok", directory["status"].GetValue<string>())
+        let! _ = bridge.WorkspaceSymbol({ query = "Order" })
+        assertWorkspaceInitialize root true
+        Assert.False(File.Exists(workspaceLoadCapture root))
+
+        let project = Path.Combine(root, "Standalone app.fsproj")
+        File.WriteAllText(project, "<Project />")
+        let! selected = selectWorkspace bridge project true
+        Assert.Equal("ok", selected["status"].GetValue<string>())
+        assertWorkspaceInitialize root false
+        assertWorkspaceLoad root [| Uri(project).AbsoluteUri |]
+    })
+
+[<Theory>]
+[<InlineData(true)>]
+[<InlineData(false)>]
+let ``Empty solution workspace is rejected before FSAC startup`` (startImmediately: bool) : Task =
+    withWorkspaceLoadRecorder (fun root bridge -> task {
+        let solution = Path.Combine(root, "Empty.slnx")
+        File.WriteAllText(solution, "<Solution />")
+
+        let! selected = selectWorkspace bridge solution startImmediately
+
+        Assert.Equal("invalid_args", selected["status"].GetValue<string>())
+        Assert.Contains("F# project", selected["message"].GetValue<string>())
+        Assert.Equal(None, bridge.CurrentProjectPath)
+        Assert.True(bridge.FsacProcess.IsNone)
+        Assert.False(File.Exists(workspaceLoadCapture root))
+    })
+
+[<Fact>]
+let ``Solution with missing members can be selected for FCS but cannot start FSAC`` () : Task =
+    withWorkspaceLoadRecorder (fun root bridge -> task {
+        let solution = Path.Combine(root, "Missing.slnx")
+        File.WriteAllText(solution, """<Solution><Project Path="Missing.fsproj" /></Solution>""")
+
+        let! rejected = selectWorkspace bridge solution true
+        Assert.Equal("invalid_args", rejected["status"].GetValue<string>())
+
+        let! selected = selectWorkspace bridge solution false
+        Assert.Equal("ok", selected["status"].GetValue<string>())
+        let result = selected["result"]
+        Assert.Equal("not_started", result["workspaceLoadStatus"].GetValue<string>())
+        Assert.Equal(Some solution, bridge.CurrentProjectPath)
+
+        let! error =
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> bridge.WorkspaceSymbol({ query = "Order" }) :> Task)
+
+        Assert.Contains("F# project", error.Message)
+        Assert.Equal(Some solution, bridge.CurrentProjectPath)
+        Assert.False(bridge.IsWorkspaceReady)
+        Assert.True(bridge.FsacProcess.IsNone)
+        Assert.False(File.Exists(workspaceLoadCapture root))
+    })
+
 [<Fact>]
 let ``Disposing bridge clears atomic diagnostic snapshots`` () =
     let bridge = new FsAutoCompleteBridge()
@@ -1985,6 +2242,172 @@ let ``SetProject rejects a non-directory workspacePath`` () : Task =
             if Directory.Exists root then
                 Directory.Delete(root, true)
     }
+
+[<Fact>]
+let ``rename acknowledgements distinguish a literal Unix backslash from a directory`` () =
+    if not (OperatingSystem.IsWindows()) then
+        let target = RenameAnalysisTarget()
+        let nested = Path.GetFullPath("nested/Library.fs")
+        let literal = Path.GetFullPath(@"nested\Library.fs")
+        let ready = target.Expect(nested, 1)
+
+        let confirm path =
+            let uri = Uri(path: string).AbsoluteUri
+            target.DocumentAnalyzed(jobj [ "textDocument", jobj [ "uri", jstr uri; "version", jint 1 ] ])
+
+        confirm literal
+        Assert.False(ready.IsCompleted)
+        confirm nested
+        Assert.True(ready.IsCompletedSuccessfully)
+
+[<Fact>]
+let ``rename acknowledgements cannot cross sessions or survive disconnect`` () : Task =
+    task {
+        let key = Path.GetFullPath("Name with spaces.fs")
+        let uri = Uri(key).AbsoluteUri
+        let retired = RenameAnalysisTarget()
+        let current = RenameAnalysisTarget()
+        let retiredWait = retired.Expect(key, 1)
+        let currentWait = current.Expect(key, 1)
+        let ack = jobj [ "textDocument", jobj [ "uri", jstr uri; "version", jint 1 ] ]
+        retired.DocumentAnalyzed(ack)
+        Assert.True(retiredWait.IsCompletedSuccessfully)
+        current.DocumentAnalyzed(null)
+        current.DocumentAnalyzed(jobj [ "textDocument", jobj [ "uri", jstr uri ] ])
+        current.DocumentAnalyzed(jobj [ "textDocument", jobj [ "uri", jstr uri; "version", jstr "1" ] ])
+        Assert.False(currentWait.IsCompleted)
+        current.Disconnect()
+        Assert.True(currentWait.IsCanceled)
+        current.DocumentAnalyzed(ack)
+        Assert.True(currentWait.IsCanceled)
+        Assert.Throws<EndOfStreamException>(fun () -> current.Expect(key, 2) |> ignore) |> ignore
+        return ()
+    }
+
+[<Fact>]
+let ``rename never asks for edits before FSAC confirms this document version`` () : Task =
+    task {
+        let root = Directory.CreateTempSubdirectory("fslangmcp_rename_ack_").FullName
+
+        try
+            let project = Path.Combine(root, "App.fsproj")
+            let source = Path.Combine(root, "Name with space.fs")
+            let script = Path.Combine(root, "fsac.fsx")
+            let requests = Path.Combine(root, "requests")
+            let disk = "module Test\nlet sum = 1\n"
+            File.WriteAllText(project, "<Project />")
+            File.WriteAllText(source, disk)
+            let requestLine = "        let methodName = root.GetProperty(\"method\").GetString()"
+
+            // Never send the exact acknowledgement for versions 2 or 3.
+            // A missed signal, stale match, or notification for another URI must
+            // not authorize sending textDocument/rename, even if it would return null.
+            let record =
+                $"""{requestLine}
+        if methodName = "textDocument/rename" then
+            System.IO.File.AppendAllText({JsonSerializer.Serialize(requests)}, "R")"""
+
+            let notifications =
+                """
+    else
+        let name = root.GetProperty("method").GetString()
+        if name = "textDocument/didOpen" || name = "textDocument/didChange" then
+            let doc = root.GetProperty("params").GetProperty("textDocument")
+            let uri = doc.GetProperty("uri").GetString()
+            let version = doc.GetProperty("version").GetInt32()
+            let publish (path: string) (number: int) =
+                let frame =
+                    JsonSerializer.Serialize(
+                        {| jsonrpc = "2.0"
+                           method = "fsharp/documentAnalyzed"
+                           ``params`` = {| textDocument = {| uri = path; version = number |} |} |})
+                Console.Out.Write("Content-Length: " + string (Encoding.UTF8.GetByteCount(frame)) + "\r\n\r\n" + frame)
+                Console.Out.Flush()
+            if version = 1 || version = 4 || version = 5 then
+                publish uri version
+            else
+                publish (uri + ".other") version
+                publish uri (version - 1)
+                publish uri (version + 1)
+"""
+            File.WriteAllText(script, fakeFsacScript.Replace(requestLine, record) + notifications)
+
+            use bridge =
+                new FsAutoCompleteBridge(
+                    fsacCommandOverride = "dotnet",
+                    fsacArgsOverride = [ "fsi"; "--exec"; script ],
+                    requestTimeoutOverride = TimeSpan.FromSeconds(1.0),
+                    evaluatedSourceFilesProvider = (fun _ -> Task.FromResult(Ok [| source |]))
+                )
+
+            let! selected = selectWorkspace bridge project true
+            Assert.Equal("ok", selected["status"].GetValue<string>())
+
+            let rename text =
+                bridge.Rename({ path = source; line = 1; character = 5; newName = "total"; text = text })
+
+            let! first = rename None
+            Assert.Equal("ok", first["status"].GetValue<string>())
+            Assert.Equal("R", File.ReadAllText(requests))
+            let unsaved = Some(disk.Replace("sum", "plus"))
+
+            let! preview =
+                bridge.RenamePreview({ path = source; line = 1; character = 5; newName = "total"; text = unsaved })
+
+            Assert.Equal("infrastructure_error", preview["status"].GetValue<string>())
+            Assert.Equal("timeout", preview["errorKind"].GetValue<string>())
+            Assert.True(preview["retryable"].GetValue<bool>())
+            let! _ = Assert.ThrowsAsync<TimeoutException>(fun () -> rename unsaved :> Task)
+            Assert.Equal("R", File.ReadAllText(requests))
+            let! recovered = rename None
+            Assert.Equal("ok", recovered["status"].GetValue<string>())
+            Assert.Equal("RR", File.ReadAllText(requests))
+            Assert.Equal(disk, File.ReadAllText(source))
+
+            // An explicitly supplied buffer does not require a backing file.
+            // The fake returns null after acknowledging this version.
+            File.Delete(source)
+            let previewSource text =
+                bridge.RenamePreview({ path = source; line = 1; character = 5; newName = "total"; text = text })
+
+            let generation = recovered["sessionGeneration"].GetValue<int64>()
+            let! absent = previewSource None
+            Assert.Equal("file_not_found", absent["errorKind"].GetValue<string>())
+            Assert.False(absent["retryable"].GetValue<bool>())
+            Assert.Equal(generation, absent["sessionGeneration"].GetValue<int64>())
+            Assert.Equal("RR", File.ReadAllText(requests))
+
+            let! buffered = previewSource unsaved
+            Assert.Equal("no_symbol", buffered["status"].GetValue<string>())
+            Assert.Equal(generation, buffered["sessionGeneration"].GetValue<int64>())
+            Assert.Equal("RRR", File.ReadAllText(requests))
+            Assert.False(File.Exists(source))
+        finally
+            Directory.Delete(root, true)
+    }
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``RenamePreview distinguishes a missing source from a lost session`` (missingParent: bool) : Task =
+    withWorkspaceLoadRecorder (fun root bridge -> task {
+        let project = Path.Combine(root, "App.fsproj")
+        let directory = if missingParent then Path.Combine(root, "gone") else root
+        let path = Path.Combine(directory, "Missing.fs")
+        File.WriteAllText(project, "<Project />")
+        let! selected = selectWorkspace bridge project true
+        Assert.Equal("ok", selected["status"].GetValue<string>())
+
+        let! preview =
+            bridge.RenamePreview({ path = path; line = 1; character = 5; newName = "total"; text = None })
+
+        Assert.Equal("infrastructure_error", preview["status"].GetValue<string>())
+        Assert.Equal("file_not_found", preview["errorKind"].GetValue<string>())
+        Assert.False(preview["retryable"].GetValue<bool>())
+        Assert.True(preview["contextMatched"].GetValue<bool>())
+        Assert.Equal(project, preview["activeProjectPath"].GetValue<string>())
+        Assert.True(preview["sessionGeneration"].GetValue<int64>() > 0L)
+    })
 
 [<Fact>]
 let ``RenamePreview reports missing FSAC executable as infrastructure error`` () : Task =
