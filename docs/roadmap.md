@@ -6,6 +6,9 @@ A living document. **Not a delivery contract** — priorities shift with real us
 
 Version 1.0 stabilizes the **35 MCP tools** from [0.21.0](https://github.com/Neftedollar/FsLangMCP/releases/tag/v0.21.0). New modes are deferred to 1.x. Incompatible changes to documented inputs or results require a major version; consumers should tolerate new optional fields.
 
+The [1.0.1 patch](release-evidence.md#101-patch) restores search coverage on large
+project graphs and corrects constructor references. It adds no tools or input fields.
+
 ## 1.0 exit criteria
 
 The maintainer accepted four [known limitations](release-evidence.md#release-decision) for 1.0.0: the cold-search target, the original Claude Code replay, independent user evidence and one unexplained parallel test failure. The [release evidence matrix](release-evidence.md#release-gates) retains those checks for follow-up. Package, CI and live platform checks still apply.
