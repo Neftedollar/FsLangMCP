@@ -18584,70 +18584,80 @@ type internal FcsBridge
     // CLI run. Returned via Task.FromResult like the other synchronous tools
     // (fsharp_project_inspect / fsharp_runtime_status) — a `task {}` with no `let!`/`do!`
     // would not statically compile to a resumable state machine (FS3511 under Release).
-    member _.AnalyzerDiagnostics(args: FcsAnalyzerDiagnosticsArgs) : Task<JsonNode> =
+    member internal _.AnalyzerDiagnosticsUsing
+        (args: FcsAnalyzerDiagnosticsArgs, disabled: bool, runProcess: AnalyzerDiagnostics.RunProcess)
+        : JsonNode =
         let invalidArgs (message: string) : JsonNode =
             jobj [ "status", jstr "invalid_args"; "message", jstr message ] :> JsonNode
 
-        let result: JsonNode =
-            match
-                args.projectPath
-                |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                |> Option.map normalizePath
-            with
-            | None ->
-                invalidArgs
-                    "fcs_analyzer_diagnostics needs a project context: pass projectPath (.fsproj/.sln/.slnx) or call set_project first."
-            | Some target ->
-                let projects = SolutionParsing.listProjects target
+        match
+            args.projectPath
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+            |> Option.map normalizePath
+        with
+        | None ->
+            invalidArgs
+                "fcs_analyzer_diagnostics needs a project context: pass projectPath (.fsproj/.sln/.slnx) or call set_project first."
+        | Some _ when not (AnalyzerDiagnostics.isSupportedSeverity args.severity) ->
+            invalidArgs "fcs_analyzer_diagnostics severity must be error, warning (warn), or info (information)."
+        | Some target ->
+            let projects = SolutionParsing.discoverProjects target
 
-                if projects.Length = 0 then
-                    invalidArgs $"fcs_analyzer_diagnostics could not resolve any .fsproj from: {target}"
-                else
-                    // Detect analyzer config across every resolved project; union the packages.
-                    let configs =
-                        projects
-                        |> Array.choose (fun p ->
-                            match ProjectHealth.detectAnalyzerConfig p with
-                            | Ok cfg -> Some(p, cfg)
-                            | Error _ -> None)
+            if projects.Length = 0 then
+                invalidArgs $"fcs_analyzer_diagnostics could not resolve any .fsproj from: {target}"
+            else
+                let configuredProjects = ResizeArray<string * ProjectHealth.AnalyzerConfig>()
+                let configErrors = ResizeArray<string>()
 
-                    let configured = configs |> Array.exists (fun (_, c) -> c.Configured)
+                for project in projects do
+                    let path = SolutionParsing.projectPath project
 
-                    let packagesJson =
-                        configs
-                        |> Array.collect (fun (_, c) -> c.Packages |> List.toArray)
-                        |> Array.distinctBy (fun p -> p.PackageId)
-                        |> Array.map ProjectHealth.analyzerPackageInfoToJson
+                    if SolutionParsing.isMissing project then
+                        configErrors.Add($"{path}: declared project file is missing")
+                    else
+                        match ProjectHealth.detectAnalyzerConfig path with
+                        | Ok config when config.Configured -> configuredProjects.Add(path, config)
+                        | Ok _ -> () // An unconfigured project must not be passed to the CLI.
+                        | Error reason -> configErrors.Add($"{path}: {reason}")
 
-                    if not configured then
+                if configuredProjects.Count = 0 then
+                    if configErrors.Count = 0 then
                         AnalyzerDiagnostics.noAnalyzersResponse ()
                     else
-                        match AnalyzerDiagnostics.detectRunner () with
-                        | None -> AnalyzerDiagnostics.configuredNotRunResponse packagesJson
-                        | Some command ->
-                            // Run the CLI only on projects that ACTUALLY have analyzers
-                            // configured (#100 review): including Configured=false projects
-                            // burned one CLI invocation each and let an analyzer-less project's
-                            // run error flip a genuinely-clean configured project to run_failed.
-                            let collected = ResizeArray<AnalyzerDiagnostics.AnalyzerDiagnostic>()
-                            let runErrors = ResizeArray<string>()
+                        let details = String.concat "; " configErrors
+                        invalidArgs $"Could not determine analyzer configuration: {details}"
+                else
+                    let packagesJson =
+                        configuredProjects
+                        |> Seq.collect (fun (_, config) -> config.Packages)
+                        |> Seq.distinctBy (fun package -> package.PackageId)
+                        |> Seq.map ProjectHealth.analyzerPackageInfoToJson
+                        |> Seq.toArray
 
-                            for projectPath, cfg in configs do
-                                if cfg.Configured then
-                                    match AnalyzerDiagnostics.runAnalyzers command projectPath with
-                                    | Ok sarif -> collected.AddRange(AnalyzerDiagnostics.parseSarif sarif)
-                                    | Error e -> runErrors.Add e
+                    match AnalyzerDiagnostics.detectRunner runProcess disabled with
+                    | None -> AnalyzerDiagnostics.configuredNotRunResponse packagesJson disabled (List.ofSeq configErrors)
+                    | Some command ->
+                        let collected = ResizeArray<AnalyzerDiagnostics.AnalyzerDiagnostic>()
+                        let runErrors = ResizeArray<string>(configErrors)
 
-                            if collected.Count = 0 && runErrors.Count > 0 then
-                                AnalyzerDiagnostics.runFailedResponse packagesJson (String.concat "; " runErrors)
-                            else
-                                let maxResults =
-                                    args.maxResults |> Option.defaultValue 200 |> max 1 |> min 1000
+                        for path, _ in configuredProjects do
+                            match AnalyzerDiagnostics.runAnalyzers runProcess command path with
+                            | Ok findings -> collected.AddRange(findings)
+                            | Error reason -> runErrors.Add($"{path}: {reason}")
 
-                                AnalyzerDiagnostics.okResponse
-                                    packagesJson
-                                    (List.ofSeq collected)
-                                    args.severity
-                                    maxResults
+                        let findings = List.ofSeq collected
+                        let maxResults = args.maxResults |> Option.defaultValue 200 |> max 1 |> min 1000
 
+                        if runErrors.Count = 0 then
+                            AnalyzerDiagnostics.okResponse packagesJson findings args.severity maxResults
+                        else
+                            AnalyzerDiagnostics.runFailedResponse
+                                packagesJson
+                                (String.concat "; " runErrors)
+                                findings
+                                args.severity
+                                maxResults
+
+    member this.AnalyzerDiagnostics(args: FcsAnalyzerDiagnosticsArgs) : Task<JsonNode> =
+        let result = this.AnalyzerDiagnosticsUsing(args, AnalyzerDiagnostics.runIsDisabled (), ProcessRunner.run)
         Task.FromResult result

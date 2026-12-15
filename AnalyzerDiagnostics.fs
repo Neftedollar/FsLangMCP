@@ -5,15 +5,13 @@
 /// CLI / FSharp.Analyzers.SDK. This module therefore splits into two parts:
 ///   1. A pure SARIF parser + grouping/filtering/counts builder — fully exercised by tests
 ///      against fixture SARIF, so the agent-facing shape is trustworthy.
-///   2. A best-effort live runner (detectRunner / runAnalyzers) that invokes the CLI when
-///      it is installed. This path is ENVIRONMENT-GATED and NOT exercised in CI (the CLI is
-///      absent in the test image). When no runner is available the tool does NOT fake
-///      diagnostics — it reports the configured analyzer packages truthfully plus a note.
+///   2. An environment-gated runner for a trusted CLI on the server's PATH. The CLI
+///      uses its existing analyzer configuration; package references do not load plugins.
 module FsLangMcp.AnalyzerDiagnostics
 
 open System
 open System.IO
-open System.Diagnostics
+open System.Text.Json
 open System.Text.Json.Nodes
 open FsLangMcp.Types
 
@@ -32,7 +30,7 @@ type AnalyzerDiagnostic =
       EndColumn: int option
       Fix: string option }
 
-// ─── SARIF parsing helpers (defensive — a malformed report degrades to []) ──────────────
+// ─── SARIF parsing and normalization ─────────────────────────────────────────────────
 
 let private prop (key: string) (node: JsonNode) : JsonNode option =
     match node with
@@ -63,10 +61,11 @@ let private asInt (node: JsonNode) : int option =
             with _ ->
                 None
 
-let private asArray (node: JsonNode option) : JsonNode list =
+let private tryArray (node: JsonNode option) =
     match node with
-    | Some(:? JsonArray as arr) -> arr |> Seq.filter (isNull >> not) |> Seq.toList
-    | _ -> []
+    | Some(:? JsonArray as arr) -> Some(Seq.toList arr)
+    | None
+    | Some _ -> None
 
 /// Convert a SARIF artifact `uri` (often `file:///...`) to a local path; pass other forms through.
 let private uriToPath (uri: string) =
@@ -92,71 +91,118 @@ let severityFromLevel (level: string option) : string =
     | Some other when not (String.IsNullOrWhiteSpace other) -> other
     | _ -> "warning"
 
-/// Best-effort analyzer label when the SARIF run carries no tool/driver name: take the
-/// leading segment of the rule id (e.g. "GRA-STRING-001" → "GRA").
-let private analyzerFromRuleId (ruleId: string) =
-    match ruleId.Split([| '-'; '.' |], StringSplitOptions.RemoveEmptyEntries) with
-    | [||] -> "analyzer"
-    | parts -> parts.[0]
+let private parseResult driverName (result: JsonNode) =
+    let stringProperty key node = node |> prop key |> Option.bind asString
+    let stringIfPresent (row: JsonObject) key =
+        not (row.ContainsKey key) || Option.isSome (stringProperty key row)
 
-/// Parse a SARIF v2.1.0 report string into normalized diagnostics. Tolerant by design:
-/// any structural surprise yields fewer rows, never an exception.
-let parseSarif (sarif: string) : AnalyzerDiagnostic list =
-    if String.IsNullOrWhiteSpace sarif then
-        []
-    else
-        try
-            match JsonNode.Parse(sarif) with
-            | null -> []
-            | root ->
-                [ for run in asArray (prop "runs" root) do
-                      let driverName =
-                          run
-                          |> prop "tool"
-                          |> Option.bind (prop "driver")
-                          |> Option.bind (prop "name")
-                          |> Option.bind asString
+    let validLevel (row: JsonObject) =
+        match stringProperty "level" row with
+        | Some "none"
+        | Some "note"
+        | Some "warning"
+        | Some "error" -> true
+        | None -> not (row.ContainsKey "level")
+        | Some _ -> false // Unknown levels are not SARIF severities.
 
-                      for result in asArray (prop "results" run) do
-                          let ruleId = result |> prop "ruleId" |> Option.bind asString |> Option.defaultValue "unknown"
+    match result |> prop "message", result with
+    | Some message, (:? JsonObject as row) when stringIfPresent row "ruleId" && validLevel row ->
+        let text =
+            stringProperty "text" message
+            |> Option.orElseWith (fun () -> stringProperty "markdown" message)
+            |> Option.orElseWith (fun () -> stringProperty "id" message)
 
-                          let level = result |> prop "level" |> Option.bind asString
+        match text with
+        | None -> Error "SARIF result has no valid message."
+        | Some text ->
+            let ruleId = stringProperty "ruleId" result |> Option.defaultValue "unknown"
 
-                          let message =
-                              result
-                              |> prop "message"
-                              |> Option.bind (prop "text")
-                              |> Option.bind asString
-                              |> Option.defaultValue ""
+            let physical =
+                prop "locations" result
+                |> tryArray
+                |> Option.bind List.tryHead
+                |> Option.bind (prop "physicalLocation")
 
-                          let physical =
-                              match asArray (prop "locations" result) with
-                              | first :: _ -> first |> prop "physicalLocation"
-                              | [] -> None
+            let file =
+                physical
+                |> Option.bind (prop "artifactLocation")
+                |> Option.bind (stringProperty "uri")
+                |> Option.map uriToPath
 
-                          let file =
-                              physical
-                              |> Option.bind (prop "artifactLocation")
-                              |> Option.bind (prop "uri")
-                              |> Option.bind asString
-                              |> Option.map uriToPath
+            let region = physical |> Option.bind (prop "region")
+            let regionInt key = region |> Option.bind (prop key) |> Option.bind asInt
 
-                          let region = physical |> Option.bind (prop "region")
-                          let regionInt k = region |> Option.bind (prop k) |> Option.bind asInt
+            Ok
+                { Analyzer = driverName
+                  Code = ruleId
+                  Severity = severityFromLevel (stringProperty "level" result)
+                  Message = text
+                  File = file
+                  StartLine = regionInt "startLine"
+                  StartColumn = regionInt "startColumn"
+                  EndLine = regionInt "endLine"
+                  EndColumn = regionInt "endColumn"
+                  Fix = None }
+    | _ -> Error "Invalid SARIF result entry."
 
-                          yield
-                              { Analyzer = driverName |> Option.defaultValue (analyzerFromRuleId ruleId)
-                                Code = ruleId
-                                Severity = severityFromLevel level
-                                Message = message
-                                File = file
-                                StartLine = regionInt "startLine"
-                                StartColumn = regionInt "startColumn"
-                                EndLine = regionInt "endLine"
-                                EndColumn = regionInt "endColumn"
-                                Fix = None } ]
-        with _ ->
-            []
+let private traverse parse nodes =
+    let rec loop accumulated = function
+        | [] -> Ok(List.rev accumulated)
+        | node :: rest ->
+            match parse node with
+            | Ok value -> loop (value :: accumulated) rest
+            | Error reason -> Error reason
+
+    loop [] nodes
+
+let private parseRun (run: JsonNode) =
+    let successfulInvocation invocation =
+        match prop "executionSuccessful" invocation with
+        | Some(:? JsonValue as value) -> value.TryGetValue<bool>() = (true, true)
+        | None
+        | Some _ -> false
+
+    match run with
+    | :? JsonObject as row ->
+        let successfulInvocations invocations =
+            not (List.isEmpty invocations) && List.forall successfulInvocation invocations
+
+        let executionSucceeded =
+            not (row.ContainsKey "invocations")
+            || (tryArray (prop "invocations" run) |> Option.exists successfulInvocations)
+
+        if not executionSucceeded then
+            Error "SARIF records an unsuccessful or invalid invocation."
+        else
+            let driverName =
+                prop "tool" run
+                |> Option.bind (prop "driver")
+                |> Option.bind (prop "name")
+                |> Option.bind asString
+                |> Option.filter (String.IsNullOrWhiteSpace >> not)
+
+            match driverName, tryArray (prop "results" run) with
+            | None, _ -> Error "SARIF run has no valid tool driver name."
+            | Some _, None -> Error "SARIF run has no valid results array."
+            | Some analyzer, Some results -> traverse (parseResult analyzer) results
+    | _ -> Error "Invalid SARIF run entry."
+
+/// Require the report structure emitted by the CLI, including an explicit results array.
+/// Optional result coordinates remain best-effort; malformed evidence is not a clean run.
+let parseSarif (sarif: string) : Result<AnalyzerDiagnostic list, string> =
+    try
+        let root = JsonNode.Parse(sarif)
+
+        if (prop "version" root |> Option.bind asString) <> Some "2.1.0" then
+            Error "Expected a SARIF 2.1.0 report."
+        else
+            match tryArray (prop "runs" root) with
+            | None
+            | Some [] -> Error "SARIF report has no valid runs."
+            | Some runs -> traverse parseRun runs |> Result.map List.concat
+    with
+    | :? JsonException
+    | :? ArgumentException -> Error "Could not parse the SARIF report."
 
 // ─── Grouping / filtering / counts (the agent-facing shape) ─────────────────────────────
 
@@ -165,6 +211,14 @@ let private normalizeSeverityFilter (s: string) =
     | "warn" -> "warning"
     | "information" -> "info"
     | other -> other
+
+let internal isSupportedSeverity severity =
+    match severity |> Option.filter (String.IsNullOrWhiteSpace >> not) |> Option.map normalizeSeverityFilter with
+    | None
+    | Some "error"
+    | Some "warning"
+    | Some "info" -> true
+    | Some _ -> false // Not in the normalized diagnostic vocabulary.
 
 /// Keep only diagnostics whose normalized severity matches `severity` (case-insensitive).
 /// None / blank ⇒ no filtering.
@@ -219,6 +273,15 @@ let countsNode (diags: AnalyzerDiagnostic list) (returned: int) : JsonNode =
 [<Literal>]
 let noAnalyzersNote = "add analyzers via fcs_analyzer_setup_preview"
 
+/// Setting this env var to "1"/"true" prevents even probing the CLI.
+[<Literal>]
+let disableRunEnvVar = "FSLANGMCP_DISABLE_ANALYZER_RUN"
+
+let internal runIsDisabled () =
+    Environment.GetEnvironmentVariable disableRunEnvVar
+    |> Option.ofObj
+    |> Option.exists (fun value -> value = "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+
 /// No analyzer configuration at all → the minimal "nothing to read" shape.
 let noAnalyzersResponse () : JsonNode =
     jobj
@@ -238,7 +301,20 @@ let private emptyCounts () : JsonNode =
 
 /// Analyzers ARE configured, but we could not run them (no CLI / running disabled).
 /// Truthfully reports the configured packages with empty diagnostics + a clear note.
-let configuredNotRunResponse (packagesJson: JsonNode array) : JsonNode =
+let configuredNotRunResponse (packagesJson: JsonNode array) disabled configErrors : JsonNode =
+    let reason =
+        if disabled then
+            $"Analyzer execution is disabled by {disableRunEnvVar}."
+        else
+            "The fsharp-analyzers CLI is unavailable on the server's PATH. A trusted CLI and its analyzer paths must already be configured; package references alone do not load analyzers."
+
+    let note =
+        match configErrors with
+        | [] -> reason
+        | errors ->
+            let details = String.concat "; " errors
+            $"{reason} Analyzer configuration was incomplete: {details}"
+
     jobj
         [ "status", jstr "analyzers_configured"
           "analyzersConfigured", jbool true
@@ -246,14 +322,12 @@ let configuredNotRunResponse (packagesJson: JsonNode array) : JsonNode =
           "runnerAvailable", jbool false
           "diagnostics", JsonArray() :> JsonNode
           "counts", emptyCounts ()
-          "note",
-          jstr
-              "Analyzers are configured but the fsharp-analyzers CLI is not available to run them — install it (dotnet tool install --global fsharp-analyzers) to read diagnostics. project_health reports analyzer SETUP; this tool reports DIAGNOSTICS when runnable." ]
+          "note", jstr note ]
     :> JsonNode
 
 /// Analyzers configured and a runner was found, but the run errored. Still reports the
 /// configured packages; surfaces the error in `note` rather than dropping the signal.
-let runFailedResponse (packagesJson: JsonNode array) (error: string) : JsonNode =
+let private emptyFailedResponse (packagesJson: JsonNode array) (error: string) : JsonNode =
     jobj
         [ "status", jstr "run_failed"
           "analyzersConfigured", jbool true
@@ -264,8 +338,9 @@ let runFailedResponse (packagesJson: JsonNode array) (error: string) : JsonNode 
           "note", jstr $"fsharp-analyzers run failed: {error}" ]
     :> JsonNode
 
-/// A successful run: severity-filter, cap at maxResults, and group into the agent shape.
-let okResponse
+let private findingsResponse
+    (status: string)
+    (note: string)
     (packagesJson: JsonNode array)
     (diags: AnalyzerDiagnostic list)
     (severity: string option)
@@ -276,45 +351,51 @@ let okResponse
     let diagnosticsArray = page |> List.map diagnosticToJson |> List.toArray
 
     jobj
-        [ "status", jstr "ok"
+        [ "status", jstr status
           "analyzersConfigured", jbool true
           "analyzerPackages", JsonArray(packagesJson) :> JsonNode
           "runnerAvailable", jbool true
           "diagnostics", JsonArray(diagnosticsArray) :> JsonNode
           "counts", countsNode filtered page.Length
           "truncated", jbool (filtered.Length > page.Length)
-          "note",
-          jstr
-              "Analyzer findings from the fsharp-analyzers run — these are ANALYZER diagnostics, NOT compiler diagnostics (use check / workspace_diagnostics for compiler errors)." ]
+          "note", jstr note ]
     :> JsonNode
 
-// ─── Live runner (environment-gated; UNEXERCISED in CI) ─────────────────────────────────
+let okResponse packagesJson diags severity maxResults =
+    findingsResponse
+        "ok"
+        "Analyzer findings from the fsharp-analyzers run — these are ANALYZER diagnostics, NOT compiler diagnostics (use check for compiler errors)."
+        packagesJson
+        diags
+        severity
+        maxResults
 
-/// Setting this env var to "1"/"true" forces detectRunner to report no runner, so the
-/// tool deterministically reports configuration without spawning a process. Tests rely on
-/// it (and on the CLI simply being absent in CI).
-[<Literal>]
-let disableRunEnvVar = "FSLANGMCP_DISABLE_ANALYZER_RUN"
+/// Preserve diagnostics from successful members without presenting an incomplete sweep as ok.
+let runFailedResponse packagesJson error diags severity maxResults =
+    match diags with
+    | [] -> emptyFailedResponse packagesJson error
+    | findings ->
+        findingsResponse
+            "run_failed"
+            $"Analyzer coverage is incomplete: {error}. Diagnostics are from successful project runs only."
+            packagesJson
+            findings
+            severity
+            maxResults
 
-let private runIsDisabled () =
-    match Environment.GetEnvironmentVariable disableRunEnvVar with
-    | null
-    | "" -> false
-    | v -> v = "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase)
+// ─── Live runner ──────────────────────────────────────────────────────────────────────
+
+type internal RunProcess = string -> string seq -> TimeSpan -> ProcessRunner.ProcessOutput
 
 /// Probe whether the `fsharp-analyzers` CLI is invokable. Returns the resolved command or
-/// None when it is not installed or running is disabled. The probe spawns the CLI with
-/// `--version`; a missing executable (Win32Exception) yields None.
-let detectRunner () : string option =
-    if runIsDisabled () then
+/// None when it is not installed or running is disabled. The CLI supports `--help`
+/// (including 0.37.2, which rejects `--version`). Probe without loading analyzers.
+let internal detectRunner (runProcess: RunProcess) disabled : string option =
+    if disabled then
         None
     else
         try
-            let result =
-                FsLangMcp.ProcessRunner.run
-                    "fsharp-analyzers"
-                    [ "--version" ]
-                    (TimeSpan.FromSeconds(15.0))
+            let result = runProcess "fsharp-analyzers" [ "--help" ] (TimeSpan.FromSeconds(15.0))
 
             if result.ExitCode = 0 then
                 Some "fsharp-analyzers"
@@ -323,11 +404,13 @@ let detectRunner () : string option =
         with _ ->
             None
 
-/// Best-effort live invocation for ONE project: run `fsharp-analyzers --project P --report T`,
-/// then return the SARIF contents of T. UNEXERCISED in CI (see module header). A fully
-/// correct invocation may also need an explicit analyzers-path; here we let the CLI resolve
-/// from the project's restored analyzers. Any failure → Error (the caller reports it honestly).
-let runAnalyzers (command: string) (projectPath: string) : Result<string, string> =
+/// Run only the configured CLI with its existing configuration and working directory.
+/// A report alone does not prove the CLI finished; confirm the exit and SARIF evidence.
+let internal runAnalyzers
+    (runProcess: RunProcess)
+    (command: string)
+    (projectPath: string)
+    : Result<AnalyzerDiagnostic list, string> =
     let reportPath =
         Path.Combine(Path.GetTempPath(), $"fslangmcp_analyzers_{Guid.NewGuid():N}.sarif")
 
@@ -335,21 +418,21 @@ let runAnalyzers (command: string) (projectPath: string) : Result<string, string
 
     try
         try
-            let result =
-                FsLangMcp.ProcessRunner.run
-                    command
-                    [ "--project"; projectPath; "--report"; reportPath ]
-                    runTimeout
+            let result = runProcess command [ "--project"; projectPath; "--report"; reportPath ] runTimeout
+            // The CLI returns -2 when analyzers emitted errors (254 in Unix exit status).
+            let findingsExit = result.ExitCode = -2 || (not (OperatingSystem.IsWindows()) && result.ExitCode = 254)
 
-            if File.Exists reportPath then
-                Ok(File.ReadAllText reportPath)
+            if result.ExitCode <> 0 && not findingsExit then
+                let stderr = result.StandardError.Trim()
+                let prefix = $"fsharp-analyzers exited with code {result.ExitCode}"
+                Error(if String.IsNullOrWhiteSpace stderr then prefix else $"{prefix}: {stderr}")
+            elif not (File.Exists reportPath) then
+                Error $"fsharp-analyzers produced no report (exit {result.ExitCode})."
             else
-                Error(
-                    if String.IsNullOrWhiteSpace result.StandardError then
-                        $"fsharp-analyzers produced no report (exit %d{result.ExitCode})"
-                    else
-                        result.StandardError.Trim()
-                )
+                match parseSarif (File.ReadAllText reportPath) with
+                | Ok findings when findingsExit && not (List.exists (fun d -> d.Severity = "error") findings) ->
+                    Error $"fsharp-analyzers exited with code {result.ExitCode} but reported no error-level findings."
+                | evidence -> evidence
         with ex ->
             Error ex.Message
     finally
