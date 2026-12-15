@@ -8,6 +8,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-11-25
+
+This pre-1.0 minor release changes some MCP responses. Clients that match
+exhaustively on outcomes should account for the new cases below.
+
+### Changed
+
+- Warm the shared `find` semantic cache during project selection, including startup
+  with a selected project. Warm-up moves work into selection rather than speeding up
+  an explicit cold query without prior selection. Set `FSLANGMCP_SEMANTIC_WARMUP=0`
+  to opt out; `set_project` reports attempted warm-up in `semanticWarmup`. Selection
+  skips project closures over 64 MiB of source and explicit assembly inputs (#225, #356).
+- Keep FCS analysis across unchanged project selections that do not restart the
+  language server (#351).
+- Invalid typed tool arguments include hints about missing, unknown or incompatible
+  fields where available, preserving the JSON-RPC error code (#268, #350).
+
+### Fixed
+
+- `find` can return `outcome="external_definition"` with the full type name and
+  assembly for an external C# type when semantic evidence exists, without inventing
+  a source location, including when the only use is a constructor call.
+  Semantic sweeps use the captured F# sources and explicit CLR assembly references
+  associated with their cache key, and decline results if the visible inputs have
+  changed by the end of the sweep (#225, #352, #355). On-demand sweeps can capture up
+  to 256 MiB per project closure; an oversized closure or ambiguous relative assembly
+  reference reports incomplete coverage with `project_snapshot_unavailable`.
+- `fcs_dead_code` reports `partial` or `unknown` with project failure details
+  when a scan cannot cover the requested projects. Incomplete candidates are
+  provisional, not evidence that a symbol is unused (#353, #357).
+- `check` rejects unsupported `fileGlob` scope/speed combinations instead of silently
+  reporting unfiltered diagnostics. The filter remains supported for cached
+  `scope="workspace", speed="fast"` checks, including auto-resolved workspaces (#339, #340).
+
+### Tests and documentation
+
+- Pin existing Hidden diagnostic counting and the unavailable-thread-telemetry
+  response; clarify and test zero-based symbol lookup coordinates (#209, #166, #247).
+- Keep asynchronous check fixtures alive until their blocked producer drains (#199, #333).
+
+## [0.20.0] - 2026-11-12
+
+0.20.0 ships the changes for the recent v0.16.0 reports #320–324, checked against
+v0.19.0 before implementation. It remains a pre-1.0 release, not the 1.0 contract freeze.
+
+### Added
+
+- `check` accepts standalone `.fsx` paths and `scope="script"`, using script SDK references,
+  NuGet `#r` resolution and relative `#load` closure without evaluating the script. Script checks
+  ignore unrelated project contexts and retain worker admission across resolution timeouts (#320).
+- Optional compact diagnostic groups preserve full verdict/count evidence while exposing occurrence
+  counts and bounded additional locations. `maxDiagnostics` controls the row cap (default 50,
+  maximum 1000); individual diagnostics remain the default. A production-JSON budget also bounds
+  long messages and repeated location strings with explicit truncation evidence (#321).
+
+### Fixed
+
+- Trusted constructor-argument mismatch diagnostics can identify the actual fully qualified selected
+  type and constructor range using exact syntax and semantic symbol evidence. Ambiguous/nested
+  expression errors are left unannotated instead of guessing a nearby constructor (#322).
+- `fcs_public_api` represents module values as `kind="value"` with `name: type`, including mutable,
+  function-valued and partially applied bindings. Actual functions and members retain their
+  callable signatures (#323).
+
+### Tests
+
+- Rechecked the v0.16.0 reports against v0.19.0. Added a real FS3520 regression proving the existing
+  `infoCount` / `belowSeverityFloorCount` / `diagnosticsNote` contract and `severity="all"` recovery;
+  #324 already behaves correctly in v0.19.0, so no additional severity fields were introduced.
+
+- Bound forced cursor-response expiry to its intended test request so an incidental early
+  timeout cannot defer the injected fault onto the retry. Production timeout and strict retry
+  behavior are unchanged.
+
+### Maintenance
+
+- Strengthened behavioral and mutation-sensitive tests, fixed legacy type-at-position lookup
+  and Python smoke severity type validation (#326), and stabilized deadline/pagination test
+  harness assertions (#316).
+- Issue forms now distinguish the running MCP server version from an installed package
+  version (#325).
+- Updated the reviewed runtime dependency pins, test tooling and documentation stack
+  (#315, #309, #313, #293), plus CI action patch/minor updates.
+
 ## [0.19.0] - 2026-10-08
 
 0.19.0 expands `find` without adding tools: the 35-tool surface remains unchanged.
@@ -1224,7 +1308,9 @@ Three LSP-readiness issues closed (#102, #103, #104); all response shapes additi
   above), so it has no link definition either — 0.15.0 compares from the
   last version that actually was tagged, 0.13.2.
 -->
-[Unreleased]: https://github.com/Neftedollar/FsLangMCP/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/Neftedollar/FsLangMCP/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.20.0...v0.21.0
+[0.20.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/Neftedollar/FsLangMCP/compare/v0.17.0...v0.17.1

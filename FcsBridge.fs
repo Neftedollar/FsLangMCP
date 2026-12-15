@@ -1,3 +1,5 @@
+#nowarn "57" // FsLangMCP pins FCS; DocumentSource.Custom is exercised end to end.
+
 module FsLangMcp.FcsBridge
 
 open System
@@ -589,7 +591,90 @@ type internal FindRequestDeadline
     member this.SemanticExpired = this.RemainingSemanticBudget() <= TimeSpan.Zero
     member this.ResponseExpired = this.RemainingResponseBudget() <= TimeSpan.Zero
 
+[<RequireQualifiedAccess>]
+module private FindExternalDefinition =
+    type Evidence =
+        { FullName: string
+          Assembly: string
+          AssemblyIdentity: string
+          AssemblyPath: string
+          ProjectPath: string
+          SourceProjectPath: string option }
+
+    let private pathComparer =
+        if OperatingSystem.IsWindows() then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
+
+    // Only a resolved CLR type at a genuine FCS reference site is evidence.
+    // Assembly simple names alone cannot disambiguate copies or identities.
+    let tryEvidence projectPath (evaluated: EvaluatedProjectSnapshot option) (symbol: FSharpSymbol) =
+        try
+            let declaringType =
+                match symbol with
+                | :? FSharpEntity as entity -> Some entity
+                // A resolved CLR constructor is evidence for its declaring type,
+                // not a competing symbol identity. Other members remain ambiguous.
+                | :? FSharpMemberOrFunctionOrValue as memberOrValue when memberOrValue.IsConstructor ->
+                    memberOrValue.DeclaringEntity
+                | _ -> None
+
+            match declaringType with
+            | Some entity when
+                not entity.IsUnresolved && not entity.IsFSharp && not entity.IsProvided
+                && not entity.IsNamespace && not entity.Assembly.IsProviderGenerated ->
+                let assembly = entity.Assembly
+                match assembly.FileName with
+                | Some assemblyPath when not (String.IsNullOrWhiteSpace assemblyPath) ->
+                    let fullName = entity.FullName
+                    let simpleName = assembly.SimpleName
+                    let identity = assembly.QualifiedName
+                    let usable limit (value: string) = not (String.IsNullOrWhiteSpace value) && value.Length <= limit
+                    if usable 512 fullName && usable 256 simpleName && usable 1024 identity then
+                        let assemblyPath = normalizePath assemblyPath
+                        let sourceProject =
+                            evaluated
+                            |> Option.bind (fun snapshot ->
+                                snapshot.CSharpProjectReferenceAssemblies
+                                |> Array.tryPick (fun (output, source) ->
+                                    if pathComparer.Equals(output, assemblyPath) then Some source else None))
+                        Some
+                            { FullName = fullName
+                              Assembly = simpleName
+                              AssemblyIdentity = identity
+                              AssemblyPath = assemblyPath
+                              ProjectPath = projectPath
+                              SourceProjectPath = sourceProject }
+                    else None
+                | _ -> None
+            | _ -> None
+        with _ -> None // FCS symbols can become unavailable in an erroneous project.
+
+    let sameIdentity (first: Evidence) (next: Evidence) =
+        let pathComparison = if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
+        String.Equals(first.FullName, next.FullName, StringComparison.Ordinal)
+        && String.Equals(first.AssemblyIdentity, next.AssemblyIdentity, StringComparison.Ordinal)
+        && String.Equals(first.AssemblyPath, next.AssemblyPath, pathComparison)
+
+    let mergeProvenance (first: Evidence) (next: Evidence) =
+        match first.SourceProjectPath, next.SourceProjectPath with
+        | Some firstPath, Some nextPath when pathComparer.Equals(firstPath, nextPath) -> first
+        | _ -> { first with SourceProjectPath = None }
+
+    let toJson (evidence: Evidence) =
+        jobj
+            [ "fullName", jstr evidence.FullName
+              "assembly", jstr evidence.Assembly
+              "projectPath", jstr evidence.ProjectPath
+              "suggestedTool", jstr "fcs_referenced_symbols"
+              match evidence.SourceProjectPath with
+              | Some path ->
+                  "sourceProjectLanguage", jstr "csharp"
+                  "sourceProjectPath", jstr path
+              | None -> () ]
+        :> JsonNode
+
 exception private FindProjectNotStartedException
+exception private ProjectSweepSnapshotChangedException of string
+exception private ProjectSweepSnapshotUnavailableException of string
 
 [<RequireQualifiedAccess; NoEquality; NoComparison>]
 type private FindTargetDiscoveryResult =
@@ -1955,15 +2040,109 @@ module internal AnalysisSnapshotKey =
         else
             normalized
 
-    let private tryReferencePath baseDirectory (optionText: string) =
-        if optionText.StartsWith("-r:", StringComparison.Ordinal) then
-            Some(normalizeFrom baseDirectory (optionText.Substring 3))
-        elif optionText.StartsWith("--reference:", StringComparison.Ordinal) then
-            Some(normalizeFrom baseDirectory (optionText.Substring 12))
+    let private tryFlagArgument prefixes (optionText: string) =
+        // As in FCS, a slash-style argument containing another slash is a
+        // rooted Unix file, not a slash-style compiler switch.
+        let couldBeOption =
+            not (optionText.StartsWith("/", StringComparison.Ordinal))
+            || optionText.IndexOf('/', 1) < 0
+            || (optionText.Length >= 3 && optionText[2] = ':')
+        if not couldBeOption then None
         else
-            None
+            prefixes
+            |> List.tryPick (fun (prefix: string) ->
+                if optionText.StartsWith(prefix, StringComparison.Ordinal) then
+                    Some(optionText.Substring(prefix.Length).Trim().Trim('"'))
+                else None)
 
-    let private captureFile (path: string) =
+    let private compilerFlags (options: FSharpProjectOptions) =
+        let original = options.OtherOptions
+        let rec loop index =
+            seq {
+                if index < original.Length then
+                    let argument = original[index]
+                    if index + 1 < original.Length &&
+                       (argument = "-r" || argument = "/r" || argument = "-I" || argument = "/I") then
+                        yield argument + ":" + original[index + 1]
+                        yield! loop (index + 2)
+                    else
+                        yield argument
+                        yield! loop (index + 1)
+            }
+        loop 0 |> Seq.toArray
+
+    let private referencePaths (arguments: string array) projectDirectory =
+        let referenceFlags = [ "-r:"; "--reference:"; "/r:"; "/reference:" ]
+        let evaluatedAbsoluteReferences =
+            arguments
+            |> Array.choose (tryFlagArgument referenceFlags)
+            |> Array.filter Path.IsPathFullyQualified
+            |> Array.map (normalizeFrom projectDirectory)
+            |> Array.distinct
+        let searchDirectories =
+            arguments
+            |> Array.choose (tryFlagArgument [ "-I:"; "--lib:"; "/I:"; "/lib:" ])
+            |> Array.collect (fun text -> text.Split([| ','; ';' |], StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries))
+            |> Array.map (normalizeFrom projectDirectory)
+
+        let resolve (reference: string) =
+            // FCS probes these extensions in order when the name does not
+            // already have one of them; dotted assembly names are not extensions.
+            let recognizedExtensions = [| ".dll"; ".exe"; ".netmodule" |]
+            let names =
+                if recognizedExtensions |> Array.exists (fun suffix -> reference.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) then
+                    [| reference |]
+                else
+                    recognizedExtensions |> Array.map (fun suffix -> reference + suffix)
+            let candidatesFor (path: string) =
+                if Path.IsPathFullyQualified(path) then [| normalizeFrom projectDirectory path |]
+                else
+                    let explicitDirectories =
+                        Array.append searchDirectories [| projectDirectory |]
+                        |> Array.map (fun directory -> normalizeFrom directory path)
+                    // ProjInfo usually already resolved the framework reference
+                    // (e.g. System.Net.Http.dll) alongside its extra bare alias.
+                    let evaluated =
+                        if Path.GetFileName(path) = path then
+                            evaluatedAbsoluteReferences
+                            |> Array.filter (fun fullPath -> pathComparer.Equals(Path.GetFileName(fullPath), path))
+                        else [||]
+                    Array.append explicitDirectories evaluated
+            let fallback = normalizeFrom projectDirectory names[0]
+            let candidates =
+                names
+                |> Array.tryPick (fun path ->
+                    let found = candidatesFor path |> Array.filter File.Exists |> Array.distinct
+                    if found.Length = 0 then None else Some found)
+                |> Option.defaultValue [||]
+            // Do not guess between distinct physical assemblies.
+            if candidates.Length = 1 then candidates[0], false
+            else fallback, candidates.Length > 1
+
+        arguments
+        |> Array.map (fun argument ->
+            tryFlagArgument referenceFlags argument
+            |> Option.map resolve)
+
+    // Every captured source and explicit CLR reference used by a sweep comes
+    // from the same read as its content key. Non-pinning key walks still stream.
+    let private maxPinnedInputBytes = 256L * 1024L * 1024L
+    let maxWarmupInputBytes = 64L * 1024L * 1024L
+
+    [<NoComparison; NoEquality>]
+    type private PinnedInputs =
+        { Sources: System.Collections.Generic.Dictionary<string, byte array * string>
+          References: System.Collections.Generic.Dictionary<string, DelayedILModuleReader * DateTime>
+          ReferencePaths: System.Collections.Generic.Dictionary<FSharpProjectOptions, string option array>
+          TryGetReader: string -> string -> (DelayedILModuleReader * DateTime) option
+          GetReader: string -> string -> byte array -> DelayedILModuleReader * DateTime }
+
+    let private captureFile
+        (path: string)
+        (pinInput: (byte array -> string -> DateTime -> unit) option)
+        (reuseInput: (string -> (int64 -> DateTime -> unit) option) option)
+        (remainingCapacity: int64)
+        =
         let unavailable state =
             { State = state
               LastWriteTimeUtcTicks = -1L
@@ -1989,8 +2168,38 @@ module internal AnalysisSnapshotKey =
                             FileShare.ReadWrite ||| FileShare.Delete
                         )
 
-                    use sha = System.Security.Cryptography.SHA256.Create()
-                    let contentHash = sha.ComputeHash(stream) |> Convert.ToHexString
+                    let hashStream () =
+                        use sha = System.Security.Cryptography.SHA256.Create()
+                        sha.ComputeHash(stream) |> Convert.ToHexString
+
+                    let readPinnedBytes () =
+                        if beforeLength > remainingCapacity then
+                            raise (ProjectSweepSnapshotUnavailableException
+                                "The project input closure exceeds the 256 MiB semantic snapshot limit.")
+
+                        let bytes = Array.zeroCreate<byte> (int beforeLength)
+                        stream.ReadExactly(bytes)
+                        if stream.ReadByte() <> -1 then
+                            raise (IOException("Input size changed while reading the semantic snapshot."))
+
+                        bytes, (System.Security.Cryptography.SHA256.HashData(bytes) |> Convert.ToHexString)
+
+                    let bytes, contentHash, reused =
+                        match pinInput, reuseInput with
+                        | None, _ -> None, hashStream (), None
+                        | Some _, Some tryReuse ->
+                            let observedHash = hashStream ()
+                            match tryReuse observedHash with
+                            | Some save -> None, observedHash, Some save
+                            | None ->
+                                stream.Position <- 0L
+                                let data, capturedHash = readPinnedBytes ()
+                                if capturedHash <> observedHash then
+                                    raise (IOException("The binary reference changed while capturing its semantic snapshot."))
+                                Some data, capturedHash, None
+                        | Some _, None ->
+                            let data, capturedHash = readPinnedBytes ()
+                            Some data, capturedHash, None
                     let after = FileInfo(path)
                     after.Refresh()
 
@@ -2000,24 +2209,37 @@ module internal AnalysisSnapshotKey =
                     then
                         capture (attemptsRemaining - 1)
                     else
-                        { State =
-                            if after.LastWriteTimeUtc.Ticks = beforeTicks && after.Length = beforeLength then
-                                "present"
-                            else
-                                "changed-during-read"
+                        let stable =
+                            after.Exists && after.LastWriteTimeUtc.Ticks = beforeTicks && after.Length = beforeLength
+                        match stable, reused, pinInput, bytes with
+                        | true, Some save, _, _ -> save after.Length after.LastWriteTimeUtc
+                        | true, _, Some save, Some data -> save data contentHash after.LastWriteTimeUtc
+                        | _ -> ()
+
+                        { State = if stable then "present" else "changed-during-read"
                           LastWriteTimeUtcTicks = after.LastWriteTimeUtc.Ticks
                           Length = after.Length
                           ContentHash = contentHash }
-            with _ ->
-                unavailable "unreadable"
+            with
+            | ProjectSweepSnapshotUnavailableException _ -> reraise ()
+            | _ -> unavailable "unreadable"
 
         capture 1
 
-    let create (projectOptions: FSharpProjectOptions) =
+    let private collect
+        (projectOptions: FSharpProjectOptions)
+        (pinnedInputs: PinnedInputs option)
+        =
+        let mutable totalPinnedBytes = 0L
+        let mutable inputFootprint = 0L
+        let footprintPaths = System.Collections.Generic.HashSet<string>(pathComparer)
         use aggregate =
             System.Security.Cryptography.IncrementalHash.CreateHash(
                 System.Security.Cryptography.HashAlgorithmName.SHA256
             )
+
+        use dependencyAggregate = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256)
+        let mutable inDependency = false
 
         let append (value: string) =
             let bytes = System.Text.Encoding.UTF8.GetBytes(if isNull value then "" else value)
@@ -2029,6 +2251,9 @@ module internal AnalysisSnapshotKey =
 
             aggregate.AppendData(header)
             aggregate.AppendData(bytes)
+            if inDependency then
+                dependencyAggregate.AppendData(header)
+                dependencyAggregate.AppendData(bytes)
 
         let appendInt (value: int) =
             append (value.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -2036,19 +2261,59 @@ module internal AnalysisSnapshotKey =
         let appendInt64 (value: int64) =
             append (value.ToString(System.Globalization.CultureInfo.InvariantCulture))
 
-        let fileSnapshots = System.Collections.Generic.Dictionary<string, FileSnapshot>(pathComparer)
+        let fileSnapshots =
+            System.Collections.Generic.Dictionary<string, FileSnapshot>(pathComparer)
 
-        let appendFile role index path =
+        let appendFile role index path allowPin =
             let normalized = normalizeFrom "" path
 
+            let consumeBudget length =
+                totalPinnedBytes <- totalPinnedBytes + length
+                if totalPinnedBytes > maxPinnedInputBytes then
+                    raise (ProjectSweepSnapshotUnavailableException
+                        "The project input closure exceeds the 256 MiB semantic snapshot limit.")
+
+            let pin =
+                pinnedInputs
+                |> Option.bind (fun inputs ->
+                    if not allowPin then None
+                    elif role = "source" && not (inputs.Sources.ContainsKey(normalized)) then
+                        Some(fun (data: byte array) hash _ ->
+                            consumeBudget (int64 data.Length)
+                            inputs.Sources.Add(normalized, (data, hash)))
+                    elif role = "assembly-reference" && not (inputs.References.ContainsKey(normalized)) then
+                        Some(fun (data: byte array) hash _ ->
+                            consumeBudget (int64 data.Length)
+                            inputs.References.Add(normalized, inputs.GetReader normalized hash data))
+                    else None)
+
+            let reuse =
+                pinnedInputs
+                |> Option.bind (fun inputs ->
+                    if pin.IsSome && role = "assembly-reference" then
+                        Some(fun hash ->
+                            inputs.TryGetReader normalized hash
+                            |> Option.map (fun captured length _ ->
+                                consumeBudget length
+                                inputs.References.Add(normalized, captured)))
+                    else None)
+
             let snapshot =
-                match fileSnapshots.TryGetValue(normalized) with
-                | true, existing -> existing
-                | false, _ ->
-                    let captured = captureFile normalized
+                match fileSnapshots.TryGetValue(normalized), pin with
+                | (true, existing), None -> existing
+                | _, _ ->
+                    let captured = captureFile normalized pin reuse (maxPinnedInputBytes - totalPinnedBytes)
+                    if pin.IsSome && captured.State <> "present" then
+                        if captured.State = "missing" then
+                            raise (ProjectSweepSnapshotUnavailableException
+                                $"A compiler input does not resolve to a file: {normalized}")
+                        raise (ProjectSweepSnapshotChangedException
+                            "An input file could not be captured for semantic analysis. Retry once edits have settled.")
                     fileSnapshots[normalized] <- captured
                     captured
 
+            if allowPin && footprintPaths.Add(normalized) then
+                inputFootprint <- inputFootprint + max 0L snapshot.Length
             append role
             appendInt index
             append normalized
@@ -2057,11 +2322,21 @@ module internal AnalysisSnapshotKey =
             appendInt64 snapshot.Length
             append snapshot.ContentHash
 
-        let visitedProjects = System.Collections.Generic.HashSet<string>(pathComparer)
+        let visitedProjects = System.Collections.Generic.Dictionary<FSharpProjectOptions, int>(HashIdentity.Reference)
 
         let rec appendProject relation parentDirectory (options: FSharpProjectOptions) =
             let projectPath = normalizeFrom parentDirectory options.ProjectFileName
             let projectDirectory = Path.GetDirectoryName(projectPath)
+            let flags = compilerFlags options
+            if pinnedInputs.IsSome && (flags |> Array.exists (fun flag -> flag.StartsWith("@", StringComparison.Ordinal))) then
+                raise (ProjectSweepSnapshotUnavailableException
+                    "Compiler response-file arguments cannot be captured as a verified semantic snapshot.")
+            let referenceSelections = referencePaths flags projectDirectory
+            if pinnedInputs.IsSome && (referenceSelections |> Array.exists (Option.exists snd)) then
+                raise (ProjectSweepSnapshotUnavailableException
+                    "More than one file matches a relative assembly reference. Specify its absolute path for semantic analysis.")
+            let resolvedReferences = referenceSelections |> Array.map (Option.map fst)
+            pinnedInputs |> Option.iter (fun inputs -> inputs.ReferencePaths.Add(options, resolvedReferences))
 
             append "project"
             append relation
@@ -2070,22 +2345,30 @@ module internal AnalysisSnapshotKey =
             append (if options.UseScriptResolutionRules then "script" else "project")
             append (if options.IsIncompleteTypeCheckEnvironment then "incomplete" else "complete")
 
-            append "compiler-options"
-            appendInt options.OtherOptions.Length
+            let fsharpOutputs =
+                System.Collections.Generic.HashSet<string>(
+                    (options.ReferencedProjects
+                     |> Seq.choose (function
+                         | FSharpReferencedProject.FSharpReference(output, _) -> Some(normalizeFrom projectDirectory output)
+                         | _ -> None)), pathComparer)
 
-            for index, optionText in options.OtherOptions |> Array.indexed do
+            append "compiler-options"
+            appendInt flags.Length
+
+            for index, optionText in flags |> Array.indexed do
                 appendInt index
                 append optionText
 
-                match tryReferencePath projectDirectory optionText with
-                | Some referencePath -> appendFile "assembly-reference" index referencePath
+                match resolvedReferences[index] with
+                | Some referencePath ->
+                    appendFile "assembly-reference" index referencePath (not (fsharpOutputs.Contains(referencePath)))
                 | None -> ()
 
             append "ordered-sources"
             appendInt options.SourceFiles.Length
 
             for index, sourcePath in options.SourceFiles |> Array.indexed do
-                appendFile "source" index (normalizeFrom projectDirectory sourcePath)
+                appendFile "source" index (normalizeFrom projectDirectory sourcePath) true
 
             append "referenced-projects"
             appendInt options.ReferencedProjects.Length
@@ -2095,26 +2378,152 @@ module internal AnalysisSnapshotKey =
 
                 match referencedProject with
                 | FSharpReferencedProject.FSharpReference(outputFile, referencedOptions) ->
+                    let previousInDependency = inDependency
+                    inDependency <- true
                     let referencedProjectPath =
                         normalizeFrom projectDirectory referencedOptions.ProjectFileName
 
                     append "fsharp-project-reference"
-                    appendFile "project-output" index (normalizeFrom projectDirectory outputFile)
+                    appendFile "project-output" index (normalizeFrom projectDirectory outputFile) false
                     append referencedProjectPath
 
-                    if visitedProjects.Add(referencedProjectPath) then
-                        appendProject "referenced" projectDirectory referencedOptions
-                    else
+                    match visitedProjects.TryGetValue(referencedOptions) with
+                    | true, ordinal ->
                         append "already-visited"
-                | _ ->
-                    // PE/IL references have no source options. Their evaluated -r:
-                    // inputs and file contents are already included above.
+                        appendInt ordinal
+                    | false, _ ->
+                        visitedProjects.Add(referencedOptions, visitedProjects.Count)
+                        appendProject "referenced" projectDirectory referencedOptions
+                    inDependency <- previousInDependency
+                | binary ->
                     append "binary-project-reference"
+                    // MSBuild's PE project reference path can differ from its
+                    // compile-line -r path (e.g. output vs reference assembly).
+                    appendFile "assembly-reference" index (normalizeFrom projectDirectory binary.OutputFile) true
 
-        append "fslangmcp-analysis-snapshot-v1"
-        visitedProjects.Add(normalizeFrom "" projectOptions.ProjectFileName) |> ignore
+        append "fslangmcp-analysis-snapshot-v3"
+        visitedProjects.Add(projectOptions, 0)
         appendProject "root" "" projectOptions
-        aggregate.GetHashAndReset() |> Convert.ToHexString
+        (aggregate.GetHashAndReset() |> Convert.ToHexString),
+        (dependencyAggregate.GetHashAndReset() |> Convert.ToHexString), inputFootprint
+
+    let createWithFootprint options = collect options None
+
+    let createWithDependencyKey options =
+        let key, dependencyKey, _ = createWithFootprint options
+        key, dependencyKey
+
+    let create options = createWithDependencyKey options |> fst
+
+    let pinProjectClosure tryGetReader getReader virtualProjectOutput (options: FSharpProjectOptions) =
+        let sources = System.Collections.Generic.Dictionary<string, byte array * string>(pathComparer)
+        let references = System.Collections.Generic.Dictionary<string, DelayedILModuleReader * DateTime>(pathComparer)
+        let resolvedReferences =
+            System.Collections.Generic.Dictionary<FSharpProjectOptions, string option array>(HashIdentity.Reference)
+        let key, _, _ =
+            collect options (Some {
+                Sources = sources
+                References = references
+                ReferencePaths = resolvedReferences
+                TryGetReader = tryGetReader
+                GetReader = getReader
+            })
+        let sourceEncoding (opts: FSharpProjectOptions) =
+            opts.OtherOptions
+            |> Array.choose (tryFlagArgument [ "--codepage:"; "/codepage:" ])
+            |> Array.tryLast
+            |> Option.map (fun codePage ->
+                match Int32.TryParse(codePage) with
+                | true, codePage ->
+                    System.Text.Encoding.GetEncoding(codePage)
+                | _ ->
+                    raise (ProjectSweepSnapshotChangedException
+                        "FCS has an invalid source encoding option."))
+            |> Option.defaultValue System.Text.Encoding.UTF8
+
+        let fileSnapshot (opts: FSharpProjectOptions) path =
+            async {
+                let encoding = sourceEncoding opts
+                let directory = Path.GetDirectoryName(opts.ProjectFileName)
+                match sources.TryGetValue(normalizeFrom directory path) with
+                | true, (data, hash) ->
+                    use content = new MemoryStream(data, false)
+                    use reader = new StreamReader(content, encoding, true)
+                    let text = SourceTextNew.ofString(reader.ReadToEnd())
+                    let version = $"{hash}:{encoding.CodePage}"
+                    return ProjectSnapshot.FSharpFileSnapshot.Create(path, version, fun () -> Task.FromResult(text))
+                | false, _ ->
+                    return raise (ProjectSweepSnapshotChangedException
+                        "FCS requested source outside the captured semantic snapshot.")
+            }
+        let rewritten = System.Collections.Generic.Dictionary<FSharpProjectOptions, FSharpProjectOptions>(HashIdentity.Reference)
+        let inProgress = System.Collections.Generic.HashSet<FSharpProjectOptions>(HashIdentity.Reference)
+
+        let rec apply (opts: FSharpProjectOptions) =
+            match rewritten.TryGetValue(opts) with
+            | true, previous -> previous
+            | false, _ ->
+                if not (inProgress.Add(opts)) then
+                    raise (ProjectSweepSnapshotChangedException
+                        "A cyclic F# project reference is outside the captured semantic snapshot.")
+                try
+                    let updated = rewrite opts
+                    rewritten.Add(opts, updated)
+                    updated
+                finally
+                    inProgress.Remove(opts) |> ignore
+
+        and rewrite (opts: FSharpProjectOptions) =
+            let directory = Path.GetDirectoryName(opts.ProjectFileName)
+            let assigned = System.Collections.Generic.HashSet<string>(pathComparer)
+            let fromPinnedStream path =
+                match references.TryGetValue(path) with
+                | true, (reader, stamp) ->
+                    FSharpReferencedProject.PEReference((fun () -> stamp), reader)
+                | _ ->
+                    raise (ProjectSweepSnapshotChangedException
+                        "A binary reference is outside the captured semantic snapshot.")
+
+            let virtualOutputs = System.Collections.Generic.Dictionary<string, string>(pathComparer)
+            let existing =
+                opts.ReferencedProjects
+                |> Array.map (function
+                    | FSharpReferencedProject.FSharpReference(output, dependency) ->
+                        let original = normalizeFrom directory output
+                        assigned.Add(original) |> ignore
+                        if String.Equals(Path.GetFileNameWithoutExtension(original), "FSharp.Core", StringComparison.OrdinalIgnoreCase) then
+                            raise (ProjectSweepSnapshotUnavailableException
+                                "FCS requires a physical FSharp.Core assembly for a source project reference.")
+                        // The pinned FCS version prefers an existing built DLL when
+                        // its mtime is newer than source. Use an unpublished identity
+                        // so this edge can only come from the captured source project.
+                        let virtualOutput = virtualProjectOutput original
+                        virtualOutputs[original] <- virtualOutput
+                        FSharpReferencedProject.FSharpReference(virtualOutput, apply dependency)
+                    | binary ->
+                        let path = normalizeFrom directory binary.OutputFile
+                        assigned.Add(path) |> ignore
+                        fromPinnedStream path)
+            let paths = resolvedReferences[opts]
+            let pinned =
+                paths
+                |> Array.choose (function
+                    | Some path when assigned.Add(path) -> Some(fromPinnedStream path)
+                    | _ -> None)
+            let compilerOptions =
+                compilerFlags opts
+                |> Array.mapi (fun i argument ->
+                    paths[i]
+                    |> Option.map (fun path ->
+                        match virtualOutputs.TryGetValue(path) with
+                        | true, virtualOutput -> "-r:" + virtualOutput
+                        | false, _ -> "-r:" + path)
+                    |> Option.defaultValue argument)
+            { opts with
+                OtherOptions = compilerOptions
+                ReferencedProjects = Array.append existing pinned
+            }
+        key, fileSnapshot, apply options
 
 /// Single construction path for user-supplied project-outline filters. Tests
 /// assert these engine guarantees directly instead of treating host speed as a
@@ -2269,6 +2678,47 @@ module private EvaluatedProjectModel =
         orderedItems
         |> projectFilesFromEvaluatedItems
 
+    let private csharpProjectReferenceAssemblies
+        projectDirectory
+        (project: Ionide.ProjInfo.Types.ProjectOptions)
+        (edges: EvaluatedProjectReference list) =
+        let pathComparer =
+            if OperatingSystem.IsWindows() then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
+        let paths = System.Collections.Generic.Dictionary<string, string option>(pathComparer)
+        let declared = System.Collections.Generic.HashSet<string>(edges |> Seq.map _.ProjectPath, pathComparer)
+        let isValue expected name metadata =
+            tryMapValueIgnoreCase name metadata
+            |> Option.exists (fun value -> String.Equals(value, expected, StringComparison.OrdinalIgnoreCase))
+
+        // The compiler-facing resolved item includes the actual ref assembly,
+        // while ReferencePath can still identify the implementation DLL.
+        match Map.tryFind "ReferencePathWithRefAssemblies" project.AllItems with
+        | None -> [||]
+        | Some references ->
+            for includePath, metadata in references do
+                let path = normalizeFrom projectDirectory includePath
+                let origin =
+                    if isValue "ProjectReference" "ReferenceSourceTarget" metadata
+                       && isValue "true" "ReferenceOutputAssembly" metadata then
+                        tryMapValueIgnoreCase "MSBuildSourceProjectFile" metadata
+                        |> Option.map (normalizeFrom projectDirectory)
+                        |> Option.filter (fun source -> declared.Contains source)
+                    else None
+
+                match paths.TryGetValue path with
+                | false, _ -> paths.Add(path, origin)
+                | true, Some prior ->
+                    if not (origin |> Option.exists (fun current -> pathComparer.Equals(current, prior))) then
+                        paths[path] <- None
+                | true, None -> ()
+
+            paths
+            |> Seq.choose (fun (KeyValue(output, origin)) ->
+                origin
+                |> Option.filter (fun source -> source.Length <= 4096 && source.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                |> Option.map (fun source -> output, source))
+            |> Seq.toArray
+
     let private packageReferences (project: Ionide.ProjInfo.Types.ProjectOptions) =
         let explicitByName =
             project.PackageReferences
@@ -2382,6 +2832,8 @@ module private EvaluatedProjectModel =
           Files = compileFiles project
           PackageReferences = packageReferences project
           ProjectReferences = projectReferences
+          CSharpProjectReferenceAssemblies =
+              csharpProjectReferenceAssemblies projectDirectory project projectReferences
           ImportedProjects = importedProjects
           OtherOptions = Array.copy fcsOptions.OtherOptions
           ReferencesExisting = existingReferences
@@ -2966,6 +3418,7 @@ type internal FcsBridge
         ?freshProjectCheckBeforeAdmissionOverride: (unit -> Task),
         ?freshProjectCheckBeforeFcsStartOverride: (unit -> Task),
         ?projectSweepWorkerOverride: (string -> Task<FSharpSymbolUse array * FSharpDiagnostic array>),
+        ?projectSweepPinnedInputsLeaseOverride: (string -> IDisposable),
         ?testsForSymbolSiteScanBeforeUseOverride: (unit -> unit),
         ?testsForSymbolFailureDeadlineExpiredOverride: (unit -> bool),
         ?testsForSymbolProjectSweepWaitMsOverride: (int -> int),
@@ -3033,6 +3486,62 @@ type internal FcsBridge
             keepAllBackgroundSymbolUses = keepAllBackgroundSymbolUses
         )
 
+    // Share only the immutable, exact-version PE reader, never a checker's
+    // mutable source context. Weak entries do not own the bytes or IL lifetime.
+    let pinnedPeReaders = BoundedCache<string * string, WeakReference<DelayedILModuleReader> * DateTime>(512)
+    let pinnedPeGate = obj ()
+    let mutable pinnedPeVersion = DateTime.UtcNow.Ticks
+
+    let tryGetPinnedPeReader path hash =
+        pinnedPeReaders.TryGet((path, hash))
+        |> Option.bind (fun (weak, version) ->
+            match weak.TryGetTarget() with
+            | true, reader -> Some(reader, version)
+            | false, _ -> None)
+
+    let getPinnedPeReader path hash (bytes: byte array) =
+        lock pinnedPeGate (fun () ->
+            match tryGetPinnedPeReader path hash with
+            | Some reader -> reader
+            | None ->
+                let reader =
+                    DelayedILModuleReader(path, fun ct ->
+                        ct.ThrowIfCancellationRequested()
+                        Some(new MemoryStream(bytes, false) :> Stream))
+
+                // FCS uses the reference stamp as a semantic version (not just
+                // filesystem metadata). Never reuse it for different bytes at one path,
+                // even if on-disk mtime was restored after a rebuild.
+                pinnedPeVersion <- pinnedPeVersion + 1L
+                let version = DateTime(pinnedPeVersion, DateTimeKind.Utc)
+                pinnedPeReaders.Set((path, hash), (WeakReference<DelayedILModuleReader>(reader), version))
+                reader, version)
+
+    // Use the snapshot-aware backend only for pinned project sweeps. It can
+    // share bounded incremental analysis across projects without a mutable
+    // DocumentSource attached to the global checker used by other tools.
+    let virtualProjectRoot =
+        Path.Combine(Path.GetTempPath(), $"fslangmcp-virtual-projects-{Guid.NewGuid():N}")
+
+    let virtualProjectOutput (original: string) =
+        let name = Path.GetFileName(original)
+        let identity =
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(original))
+            |> Convert.ToHexString
+        Path.Combine(virtualProjectRoot, identity, name)
+
+    let sweepChecker =
+        FSharpChecker.Create(
+            projectCacheSize = defaultProjectCacheSize,
+            keepAssemblyContents = keepAssemblyContents,
+            keepAllBackgroundResolutions = keepAllBackgroundResolutions,
+            keepAllBackgroundSymbolUses = keepAllBackgroundSymbolUses,
+            useTransparentCompiler = true,
+            transparentCompilerCacheSizes = TransparentCompiler.CacheSizes.Create 8
+        )
+
+    let scriptChecker = ScriptChecking.Runner(checker)
+
     // Bounded caches keyed by a string combining projectPath + projectOptions hash.
     // Keep the source label with the options so cache hits report the same
     // resolution path as the original miss.
@@ -3084,7 +3593,7 @@ type internal FcsBridge
         BoundedCheckWorkAdmission("project type-check", freshProjectCheckCapacity)
 
     let freshProjectChecksInFlight =
-        ConcurrentDictionary<string, Lazy<Task<FSharpDiagnostic array * string * string>>>()
+        ConcurrentDictionary<string, Lazy<Task<FSharpDiagnostic array * string * string * ConstructorDiagnostics.Enrichment>>>()
 
     let snapshotComputationAdmission =
         BoundedCheckWorkAdmission("project snapshot computation", 1)
@@ -4455,8 +4964,14 @@ type internal FcsBridge
 
         $"%s{pp}::%s{po}"
 
+    let dependencyKeys = BoundedCache<string, string>(128)
+    let snapshotFootprints = BoundedCache<string, int64>(128)
+    let previousDependencyKeys = BoundedCache<string, string>(128)
+
     let computeAnalysisSnapshotKey (projectOptions: FSharpProjectOptions) =
-        let key = AnalysisSnapshotKey.create projectOptions
+        let key, dependencyKey, footprint = AnalysisSnapshotKey.createWithFootprint projectOptions
+        dependencyKeys.Set(key, dependencyKey)
+        snapshotFootprints.Set(key, footprint)
         Interlocked.Increment(&analysisSnapshotComputeCount) |> ignore
         key
 
@@ -4468,6 +4983,9 @@ type internal FcsBridge
     // Cheap, in-memory identity for sharing the expensive content snapshot walk.
     // The final AnalysisSnapshotKey still hashes every source/reference byte; this
     // structural prefix only decides which concurrent callers may share that walk.
+    let snapshotOptionsIdentity =
+        System.Runtime.CompilerServices.ConditionalWeakTable<FSharpProjectOptions, string>()
+
     let snapshotComputationKey (projectOptions: FSharpProjectOptions) =
         use aggregate =
             System.Security.Cryptography.IncrementalHash.CreateHash(
@@ -4480,6 +4998,9 @@ type internal FcsBridge
             aggregate.AppendData([| 0uy |])
 
         append (analysisProjectIdentity projectOptions)
+        // The same path and local flags can have different resolved reference
+        // graphs. Only share the in-flight fingerprint for the same option node.
+        append (snapshotOptionsIdentity.GetValue(projectOptions, fun _ -> Guid.NewGuid().ToString("N")))
 
         for sourceFile in projectOptions.SourceFiles do
             append sourceFile
@@ -4608,12 +5129,28 @@ type internal FcsBridge
         =
         acquireAnalysisSnapshotKey projectOptions (Some remainingBudget)
 
+    let invalidateFSharpProjectClosure (root: FSharpProjectOptions) =
+        let visited = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+
+        let rec invalidate (options: FSharpProjectOptions) =
+            if visited.Add(analysisProjectIdentity options) then
+                for reference in options.ReferencedProjects do
+                    match reference with
+                    | FSharpReferencedProject.FSharpReference(_, dependencyOptions) -> invalidate dependencyOptions
+                    | _ -> ()
+
+                checker.InvalidateConfiguration(options)
+
+        invalidate root
+
     let commitAnalysisSnapshotKey (projectOptions: FSharpProjectOptions) (key: string) =
         let projectIdentity = analysisProjectIdentity projectOptions
 
         Interlocked.Increment(&analysisSnapshotCommitCount) |> ignore
 
         lock analysisSnapshotGate (fun () ->
+            let priorDependencyKey = previousDependencyKeys.TryGet projectIdentity
+            let currentDependencyKey = dependencyKeys.TryGet key
             let invalidate =
                 match lastAnalysisSnapshotByProject.TryGetValue(projectIdentity) with
                 | true, previous when previous <> key ->
@@ -4633,7 +5170,12 @@ type internal FcsBridge
                 // Keep invalidation inside the gate: a concurrent caller observing the
                 // just-recorded key must not proceed before the FCS cache is actually
                 // invalidated.
-                checker.InvalidateConfiguration(projectOptions))
+                if priorDependencyKey.IsNone || currentDependencyKey.IsNone || priorDependencyKey <> currentDependencyKey then
+                    invalidateFSharpProjectClosure projectOptions
+                else checker.InvalidateConfiguration(projectOptions)
+                match currentDependencyKey with
+                | Some dependencyKey -> previousDependencyKeys.Set(projectIdentity, dependencyKey)
+                | None -> previousDependencyKeys.TryRemove projectIdentity |> ignore)
 
     let analysisSnapshotKey (projectOptions: FSharpProjectOptions) =
         let key = computeAnalysisSnapshotKey projectOptions
@@ -7043,7 +7585,7 @@ type internal FcsBridge
     // the real worker; legacy callers use the timeout wrapper below. In both cases
     // projectUsesInFlight deduplicates retries.
     member private _.ProjectSweepUsesActual
-        (usesKey: string, options: FSharpProjectOptions, ?observeCache: bool -> unit)
+        (usesKey: string, options: FSharpProjectOptions, ?observeCache: bool -> unit, ?canPublish: FSharpDiagnostic array -> bool)
         : Task<FSharpSymbolUse array * FSharpDiagnostic array> =
         task {
             match projectUsesCache.TryGet(usesKey) with
@@ -7072,20 +7614,55 @@ type internal FcsBridge
                                                                 | Some worker -> worker options.ProjectFileName
                                                                 | None ->
                                                                     task {
+                                                                        let pinnedKey, fileSnapshot, pinnedOptions =
+                                                                            AnalysisSnapshotKey.pinProjectClosure tryGetPinnedPeReader getPinnedPeReader virtualProjectOutput options
+
+                                                                        if pinnedKey <> usesKey then
+                                                                            raise (ProjectSweepSnapshotChangedException
+                                                                                "Project inputs changed before semantic analysis. Retry once edits have settled.")
+
+                                                                        // Deterministic test seam around actual FCS consumption.
+                                                                        use _testLease =
+                                                                            projectSweepPinnedInputsLeaseOverride
+                                                                            |> Option.map (fun acquire -> acquire options.ProjectFileName)
+                                                                            |> Option.defaultValue null
+
+                                                                        let accumulator =
+                                                                            System.Collections.Generic.Dictionary<FSharpProjectOptions, ProjectSnapshot.FSharpProjectSnapshot>(
+                                                                                HashIdentity.Reference)
+                                                                        let! snapshot =
+                                                                            ProjectSnapshot.FSharpProjectSnapshot.FromOptions(pinnedOptions, fileSnapshot, accumulator)
+                                                                            |> asTask
                                                                         let! results =
-                                                                            checker.ParseAndCheckProject(options)
+                                                                            sweepChecker.ParseAndCheckProject(snapshot)
                                                                             |> asTask
 
                                                                         let uses = results.GetAllUsesOfAllSymbols()
                                                                         return uses, results.Diagnostics
                                                                     }
 
-                                                            // set_project may clear caches while this
-                                                            // uncancellable FCS walk is still running. Do
-                                                            // not repopulate a new generation with the old
-                                                            // workspace's result.
-                                                            if Volatile.Read(&projectUsesCacheGeneration) = generation then
-                                                                projectUsesCache.Set(usesKey, value)
+                                                            // The sweep consumed captured sources and explicit PE inputs;
+                                                            // don't return or publish that result if the visible project
+                                                            // inputs are now different. Clear the legacy checker state too
+                                                            // in case another operation read live files during the change.
+                                                            let stable = computeAnalysisSnapshotKey options = usesKey
+
+                                                            lock analysisSnapshotGate (fun () ->
+                                                                // Cache clear and publication are serialized, so an old
+                                                                // workspace worker cannot mutate the new generation.
+                                                                if Volatile.Read(&projectUsesCacheGeneration) = generation then
+                                                                    if stable then
+                                                                        if canPublish |> Option.forall (fun allow -> allow (snd value)) then
+                                                                            projectUsesCache.Set(usesKey, value)
+                                                                    else
+                                                                        let identity = analysisProjectIdentity options
+                                                                        lastAnalysisSnapshotByProject.Remove(identity) |> ignore
+                                                                        previousDependencyKeys.TryRemove(identity) |> ignore
+                                                                        invalidateFSharpProjectClosure options)
+
+                                                            if not stable then
+                                                                raise (ProjectSweepSnapshotChangedException
+                                                                    "Project inputs changed during semantic analysis. Retry once edits have settled.")
 
                                                             return value
                                                         }
@@ -7100,6 +7677,48 @@ type internal FcsBridge
                 let work = pending.Value
                 observeFault work
                 return! work
+        }
+
+    // Share Find's content-addressed cache and worker admission. The budget bounds
+    // selection's wait, not synchronous compiler work already admitted by FCS.
+    member internal this.WarmSelectedUses(paths: string array, ct: CancellationToken) =
+        task {
+            let budget = TimeSpan.FromSeconds(20.0)
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource(ct)
+            deadline.CancelAfter(budget)
+            let token = deadline.Token
+            let generation = Volatile.Read(&projectUsesCacheGeneration)
+            let remaining () = budget - elapsed.Elapsed
+            let live () = not token.IsCancellationRequested && Volatile.Read(&projectUsesCacheGeneration) = generation
+            let noErrors = Array.forall (fun (d: FSharpDiagnostic) -> d.Severity <> FSharpDiagnosticSeverity.Error)
+            let mutable warmed = 0
+
+            for path in paths |> Array.truncate 8 do
+                if live () then
+                    try
+                        use optionsWaiter = this.AcquireFsprojEntryWithinBudget(path, Some remaining, callerIsNeeded = live)
+                        let! entry, _ = optionsWaiter.Operation.WaitAsync(token)
+                        if live () then
+                            let options = entry.Options
+                            use snapshot = acquireAnalysisSnapshotKeyActual options remaining
+                            let! key = snapshot.Operation.WaitAsync(token)
+                            let affordable =
+                                snapshotFootprints.TryGet(key)
+                                |> Option.exists (fun bytes -> bytes <= AnalysisSnapshotKey.maxWarmupInputBytes)
+                            if live () && affordable then
+                                commitAnalysisSnapshotKey options key
+                                let actual =
+                                    this.ProjectSweepUsesActual(
+                                        key, options, canPublish = fun diagnostics -> live () && noErrors diagnostics)
+                                let! _, diagnostics = actual.WaitAsync(token)
+                                if live () && noErrors diagnostics && projectUsesCache.TryGet(key).IsSome then
+                                    warmed <- warmed + 1
+                    with
+                    | :? OperationCanceledException when token.IsCancellationRequested -> ()
+                    | ex -> eprintfn "Selection-time semantic warm-up skipped a project (%s)." (ex.GetType().Name)
+
+            return warmed
         }
 
     member private this.ProjectSweepUses
@@ -7928,6 +8547,10 @@ type internal FcsBridge
                 && (kindResolved = "auto" || kindResolved = "symbol" || kindResolved = "definition")
 
             let wantDefsOnly = kindResolved = "definition"
+            let inspectExternalDefinition = wantDefsOnly && exact && cursorPayload.IsNone
+            let mutable externalEvidence = None
+            let mutable externalEvidenceAmbiguous = false
+            let mutable externalEvidenceHasErrors = false
             let wantField = inventoryQueries.IsNone && (kindResolved = "auto" || kindResolved = "field")
             let wantMember = inventoryQueries.IsNone && (kindResolved = "auto" || kindResolved = "members")
             let inventoryCollector =
@@ -8108,6 +8731,8 @@ type internal FcsBridge
                     deadline.Telemetry.SetPhase("classification")
                     for diagnostic in projDiagnostics do
                         aggregatedDiagnostics.Add(normalizePath fsproj, diagnostic)
+                        if inspectExternalDefinition && diagnostic.Severity = FSharpDiagnosticSeverity.Error then
+                            externalEvidenceHasErrors <- true
 
                     // Per-file record-field form classifier (literal vs with-update).
                     let parsingOptions, _ = checker.GetParsingOptionsFromProjectOptions(options)
@@ -8310,6 +8935,20 @@ type internal FcsBridge
                                     nameCount <- nameCount + 1
                                     let k = if u.IsFromDefinition then "definition" else "reference"
                                     add false u k false null null
+                                elif inspectExternalDefinition && not externalEvidenceAmbiguous then
+                                    let inScope =
+                                        match fileScopePath with
+                                        | Some path ->
+                                            let range = u.Range
+                                            String.Equals(normalizePath range.FileName, path, sourcePathComparison)
+                                        | None -> true
+
+                                    if inScope then
+                                        match externalEvidence, FindExternalDefinition.tryEvidence fsproj optionsEntry.EvaluatedSnapshot u.Symbol with
+                                        | None, Some next -> externalEvidence <- Some next
+                                        | Some first, Some next when FindExternalDefinition.sameIdentity first next ->
+                                            externalEvidence <- Some(FindExternalDefinition.mergeProvenance first next)
+                                        | _ -> externalEvidenceAmbiguous <- true
 
                             nameIndex <- nameIndex + 1
 
@@ -8406,9 +9045,11 @@ type internal FcsBridge
                                   else
                                       match ex with
                                       | SdkPreflight.SdkPinUnsatisfiable _ -> "sdk_not_found"
+                                      | ProjectSweepSnapshotChangedException _ -> "project_inputs_changed"
+                                      | ProjectSweepSnapshotUnavailableException _ -> "project_snapshot_unavailable"
                                       | _ -> "project_failure"
                               )
-                              "retryable", jbool (timedOut || busy)
+                              "retryable", jbool (timedOut || busy || (match ex with ProjectSweepSnapshotChangedException _ -> true | _ -> false))
                               "error", jstr ex.Message
                               "elapsedMs", jint (int projSw.ElapsedMilliseconds) ]
                             @ typedFailureFields
@@ -8593,13 +9234,21 @@ type internal FcsBridge
             // allowed to hide before that boundary.
             let totalSites = siteByKey.Count
             let fcsMatched = totalSites > 0
+            // Preserve workspace semantics: an earlier external use cannot rule
+            // out a same-named F# declaration in a later or unexamined project.
+            let externalDefinition =
+                if fcsMatched || not coverageComplete || deadline.SemanticExpired
+                    || externalEvidenceAmbiguous || externalEvidenceHasErrors then None
+                else externalEvidence
+
+            let haveConclusiveFcsEvidence = fcsMatched || externalDefinition.IsSome
 
             let mutable fsacFallbackTimedOut = false
             let mutable fsacFallbackNotStarted = false
 
             let! fsacProbeResult =
                 task {
-                    if fcsMatched || kindResolved = "field" then
+                    if haveConclusiveFcsEvidence || kindResolved = "field" then
                         // A workspace-symbol count is not evidence of a field USE.
                         // Even a real unused declaration must not turn zero sites into
                         // matched=true. Field-only results rely exclusively on FCS sites.
@@ -8713,7 +9362,7 @@ type internal FcsBridge
                 | FindFsacProbeResult.Unavailable reason -> 0, "unavailable", Some reason
 
             let matched: bool option =
-                if fcsMatched || fsacHits > 0 then
+                if haveConclusiveFcsEvidence || fsacHits > 0 then
                     Some true
                 elif coverageComplete && not fsacFallbackTimedOut then
                     Some false
@@ -8721,10 +9370,11 @@ type internal FcsBridge
                     None
 
             let outcome =
-                match matched with
-                | Some true -> "matched"
-                | Some false -> "not_found"
-                | None -> "indeterminate"
+                match externalDefinition, matched with
+                | Some _, _ -> "external_definition"
+                | None, Some true -> "matched"
+                | None, Some false -> "not_found"
+                | None, None -> "indeterminate"
 
             let responseStatus =
                 if coverageComplete && not fsacFallbackTimedOut then
@@ -8736,6 +9386,7 @@ type internal FcsBridge
 
             let via =
                 if fcsMatched then "fcs-multiproject-sweep"
+                elif externalDefinition.IsSome then "fcs-referenced-assembly"
                 elif fsacHits > 0 then "fsac-symbol-index"
                 elif targetDiscoveryMaterializationTimedOut then "incomplete-target-discovery"
                 elif fsacFallbackTimedOut then "incomplete-fsac-fallback"
@@ -9197,7 +9848,7 @@ type internal FcsBridge
                         "partial"
 
                 let fsacFallbackPhaseStatus =
-                    if fcsMatched || kindResolved = "field" then
+                    if haveConclusiveFcsEvidence || kindResolved = "field" then
                         "not_needed"
                     elif fsacFallbackNotStarted then
                         "not_started"
@@ -9272,6 +9923,9 @@ type internal FcsBridge
                       "fsacFallbackReason",
                       (fsacFallbackReason |> Option.map jstr |> Option.defaultValue null) ]
                 :> JsonNode
+
+            externalDefinition
+            |> Option.iter (fun evidence -> resolution["externalDefinition"] <- FindExternalDefinition.toJson evidence)
 
             let breakdown =
                 jobj
@@ -10639,7 +11293,7 @@ type internal FcsBridge
     // the caller turns into verdict="unknown" rather than a confident clean.
     member private this.FreshProjectCheck
         (fsproj: string, remainingBudget: unit -> TimeSpan)
-        : Task<Result<FSharpDiagnostic array * string * string, CheckBlockingFailure>> =
+        : Task<Result<FSharpDiagnostic array * string * string * ConstructorDiagnostics.Enrichment, CheckBlockingFailure>> =
         task {
             try
                 let! options, optionsSource =
@@ -10669,7 +11323,7 @@ type internal FcsBridge
                             freshProjectChecksInFlight.GetOrAdd(
                                 workKey,
                                 fun _ ->
-                                    Lazy<Task<FSharpDiagnostic array * string * string>>(
+                                    Lazy<Task<FSharpDiagnostic array * string * string * ConstructorDiagnostics.Enrichment>>(
                                         (fun () ->
                                             task {
                                                 try
@@ -10728,16 +11382,28 @@ type internal FcsBridge
                                                                         Interlocked.Increment(&projectTypeCheckStartCount)
                                                                         |> ignore
 
-                                                                        let! diagnostics =
+                                                                        let! diagnostics, enrichment =
                                                                             match freshProjectCheckWorkerOverride with
-                                                                            | Some worker -> worker options
+                                                                            | Some worker ->
+                                                                                task {
+                                                                                    let! diagnostics = worker options
+                                                                                    return diagnostics, ConstructorDiagnostics.empty
+                                                                                }
                                                                             | None ->
                                                                                 task {
                                                                                     let! results =
                                                                                         checker.ParseAndCheckProject(options)
                                                                                         |> asTask
 
-                                                                                    return results.Diagnostics
+                                                                                    let! enrichment =
+                                                                                        ConstructorDiagnostics.fromProjectResults
+                                                                                            checker
+                                                                                            options
+                                                                                            results
+                                                                                            (fun () -> remainingBudget () > TimeSpan.Zero)
+                                                                                        |> asTask
+
+                                                                                    return results.Diagnostics, enrichment
                                                                                 }
 
                                                                         // A caller may have timed out while the
@@ -10775,7 +11441,8 @@ type internal FcsBridge
                                                                             return
                                                                                 diagnostics,
                                                                                 options.ProjectFileName,
-                                                                                optionsSource
+                                                                                optionsSource,
+                                                                                enrichment
                                                                 }
                                                         )
                                                 finally
@@ -11185,6 +11852,8 @@ type internal FcsBridge
             let severityFloor = (args.severity |> Option.defaultValue "error").Trim().ToLowerInvariant()
             let scopeRaw = (args.scope |> Option.defaultValue "auto").Trim().ToLowerInvariant()
             let timeoutMs = args.timeoutMs |> Option.defaultValue 60000
+            let compact = defaultArg args.compact false
+            let maxDiagnostics = defaultArg args.maxDiagnostics 50
             let checkBudget = TimeSpan.FromMilliseconds(float (max 0 timeoutMs))
             let checkElapsed = System.Diagnostics.Stopwatch.StartNew()
 
@@ -11208,6 +11877,9 @@ type internal FcsBridge
             let invalid msg =
                 jobj [ "status", jstr "invalid_args"; "message", jstr msg ] :> JsonNode
 
+            let unsupportedFileGlobMessage =
+                "fileGlob is supported only with scope=\"workspace\" and speed=\"fast\" (cached diagnostics). Remove fileGlob and set speed=\"trusted\" for a fresh full-context check, or remove fileGlob and use scope=\"file\", speed=\"trusted\", and path for a fresh single-file check."
+
             let hasText (o: string option) =
                 o |> Option.exists (String.IsNullOrWhiteSpace >> not)
 
@@ -11222,10 +11894,15 @@ type internal FcsBridge
                 return invalid $"snippetPosition must be 'start' or 'end' (got '{snippetPosition}')"
             elif not (List.contains severityFloor severityNames) then
                 return invalid $"severity must be one of error|warning|information|hint|all (got '{severityFloor}')"
-            elif not (List.contains scopeRaw [ "auto"; "file"; "project"; "workspace"; "snippet" ]) then
-                return invalid $"scope must be one of auto|file|project|workspace|snippet (got '{scopeRaw}')"
+            elif not (List.contains scopeRaw [ "auto"; "file"; "project"; "workspace"; "snippet"; "script" ]) then
+                return invalid $"scope must be one of auto|file|project|workspace|snippet|script (got '{scopeRaw}')"
             elif timeoutMs < 0 then
                 return invalid $"timeoutMs must be non-negative (got {timeoutMs})"
+            elif maxDiagnostics < 1 || maxDiagnostics > 1000 then
+                return invalid "maxDiagnostics must be between 1 and 1000."
+            elif args.fileGlob.IsSome && (speed <> "fast" || (scopeRaw <> "auto" && scopeRaw <> "workspace")) then
+                // Reject explicit unsupported combinations before project discovery.
+                return invalid unsupportedFileGlobMessage
             else
 
             // Severity floor → rank (Error = 1, highest). A diagnostic is surfaced in the
@@ -11312,8 +11989,15 @@ type internal FcsBridge
                     | None -> Task.FromResult(None, None)
                 | None -> Task.FromResult(None, None)
 
+            let isScriptPath =
+                args.path
+                |> Option.exists (fun path ->
+                    String.Equals(Path.GetExtension(path), ".fsx", StringComparison.OrdinalIgnoreCase))
+
             let! resolvedScope, autoScopeDiscoveryFailure =
                 match scopeRaw with
+                | "script" -> Task.FromResult("script", None)
+                | "file" when isScriptPath -> Task.FromResult("script", None)
                 | "file" -> Task.FromResult("file", None)
                 | "project" -> Task.FromResult("project", None)
                 | "workspace" -> Task.FromResult("workspace", None)
@@ -11322,7 +12006,7 @@ type internal FcsBridge
                     if hasText args.snippet then
                         Task.FromResult("snippet", None)
                     elif hasText args.path then
-                        Task.FromResult("file", None)
+                        Task.FromResult((if isScriptPath then "script" else "file"), None)
                     else
                         match sweepTargetOpt with
                         | None -> Task.FromResult("project", None)
@@ -11488,13 +12172,17 @@ type internal FcsBridge
                 (reason: string option)
                 (extra: (string * JsonNode) list)
                 : JsonNode =
-                // Hard cap the surfaced `diagnostics` array so a genuinely-erroring large
-                // project (or an unrestored false-error wall that slips past the probe)
-                // can never overflow the MCP token ceiling. errorCount/warningCount/
-                // totalDiagnostics stay FULL-set accurate — only the array is truncated.
-                let diagnosticsCap = 50
-                let cappedDiagNodes = diagNodes |> Array.truncate diagnosticsCap
-                let diagnosticsTruncated = diagNodes.Length > diagnosticsCap
+                // The row cap controls presentation; the final production-JSON
+                // guard below also handles long paths, messages, and group locations.
+                // Counts stay FULL-set accurate when diagnostic rows are reduced.
+                let surfaced =
+                    diagNodes
+                    |> Array.filter (fun node ->
+                        let rank = CheckDiagnostics.severityRank node
+                        rank >= 1 && rank <= floorRank)
+                let rows = if compact then CheckDiagnostics.group surfaced else surfaced
+                let cappedDiagNodes = rows |> Array.truncate maxDiagnostics
+                let diagnosticsTruncated = rows.Length > maxDiagnostics
 
                 // #190: totalDiagnostics silently disagreed with errorCount+warningCount
                 // whenever the full set held Info/Hidden diagnostics — agents read the gap
@@ -11510,7 +12198,7 @@ type internal FcsBridge
                 // full set), not an independently-observable quantity, so there is nothing
                 // to tally it against — measured before the diagnosticsCap truncation above
                 // so the cap and the floor never overlap in what they explain.
-                let belowSeverityFloorCount = max 0 (totalDiagnostics - diagNodes.Length)
+                let belowSeverityFloorCount = max 0 (totalDiagnostics - surfaced.Length)
 
                 let diagnosticsNote =
                     if belowSeverityFloorCount > 0 then
@@ -11540,17 +12228,25 @@ type internal FcsBridge
                       "totalDiagnostics", jint totalDiagnostics
                       "infoCount", jint infoCount
                       "belowSeverityFloorCount", jint belowSeverityFloorCount
+                      "diagnosticsGrouped", jbool compact
+                      "diagnosticGroupCount", (if compact then jint rows.Length else null)
+                      "surfacedDiagnosticCount", jint surfaced.Length
+                      "maxDiagnostics", jint maxDiagnostics
                       "diagnosticsNote", diagnosticsNote
                       "reason", (match reason with Some r -> jstr r | None -> null) ]
                     @ narrowCoverageFields
                     @ extra
                 )
                 :> JsonNode
+                |> CheckDiagnostics.boundResponse
 
             // FCS-diagnostics surfacing shared by every trusted (FCS) scope.
-            let surfaceFcs (diags: FSharpDiagnostic array) =
+            let surfaceFcs enrichment (diags: FSharpDiagnostic array) =
                 let surfaced = diags |> Array.filter (fun d -> passesFloor d.Severity)
-                let nodes = surfaced |> Array.map diagnosticToJson
+                let nodes =
+                    diags
+                    |> Array.map (fun diagnostic ->
+                        diagnosticToJson diagnostic |> ConstructorDiagnostics.enrich enrichment diagnostic)
                 let files = surfaced |> Array.map (fun d -> normalizePath d.FileName) |> Array.distinct
                 nodes, files
 
@@ -11584,6 +12280,70 @@ type internal FcsBridge
                         [||]
                         (Some discoveryReason)
                         ([ ("projectsSwept", jint 0) ] @ blockingFields discoveryFailure)
+            | _ when args.fileGlob.IsSome && resolvedScope <> "workspace" ->
+                // Auto can resolve to file/script/snippet/project. Failed discovery
+                // stays unknown above; never reinterpret it as a supported selection.
+                return invalid unsupportedFileGlobMessage
+            // ── Standalone scripts: their own SDK, #r and #load closure, no project. ──
+            | "script" ->
+                match args.path with
+                | None -> return invalid "scope='script' requires a .fsx path."
+                | Some path when String.IsNullOrWhiteSpace(path) || not isScriptPath ->
+                    return invalid "scope='script' requires a .fsx path."
+                | Some _ when speed <> "trusted" ->
+                    return invalid "Standalone scripts require speed='trusted'; FSAC project snapshots do not cover scripts."
+                | Some path ->
+                    match validateSourcePath "check" None path with
+                    | Some err -> return err
+                    | None ->
+                        let fullPath = normalizePath path
+                        let! result = scriptChecker.Check(fullPath, remainingCheckBudget ())
+
+                        match result with
+                        | Ok checkedScript ->
+                            let diags = checkedScript.Diagnostics
+                            let errorCount, warningCount = countDiagnosticsBySeverity diags
+                            let nodes, files = surfaceFcs checkedScript.Enrichment diags
+                            return
+                                build
+                                    (if errorCount > 0 then "errors" else "clean")
+                                    true
+                                    "fcs"
+                                    None
+                                    errorCount
+                                    warningCount
+                                    (countInfoDiagnostics diags)
+                                    diags.Length
+                                    nodes
+                                    files
+                                    None
+                                    [ "mode", jstr "fsx"
+                                      "scriptPath", jstr fullPath
+                                      "optionsSource", jstr "script"
+                                      "sourceFiles", JsonArray(checkedScript.Options.SourceFiles |> Array.map normalizePath |> Array.distinct |> Array.map jstr) :> JsonNode
+                                      "evaluated", jbool false ]
+                        | Error failure ->
+                            let reason, blocker =
+                                match failure with
+                                | ScriptChecking.ScriptFailure.Timeout ->
+                                    overallTimeoutReason, genericBlockingReason "timeout" overallTimeoutReason true
+                                | ScriptChecking.ScriptFailure.Busy ->
+                                    let message = "A previous script check is still running; retry after it completes."
+                                    message, genericBlockingReason "fcs_worker_busy" message true
+                                | ScriptChecking.ScriptFailure.SdkNotFound failure ->
+                                    failure.Message, SdkPreflight.toBlockingReason failure.Pin failure.InstalledSdks
+                                | ScriptChecking.ScriptFailure.SdkUnavailable message ->
+                                    message, genericBlockingReason "script_sdk_unavailable" message false
+                                | ScriptChecking.ScriptFailure.Failed message ->
+                                    message, genericBlockingReason "script_failure" message false
+
+                            return
+                                build "unknown" false "fcs" None 0 0 0 0 [||] [||] (Some reason)
+                                    [ "mode", jstr "fsx"
+                                      "scriptPath", jstr fullPath
+                                      "evaluated", jbool false
+                                      "blockingReason", blocker ]
+
             // ── snippet: always FRESH (ignores speed); placement-aware validation ──
             | "snippet" ->
                 match args.snippet with
@@ -11663,7 +12423,13 @@ type internal FcsBridge
                                 else
                                     "clean", true, None
 
-                            let nodes, _ = surfaceFcs allDiags
+                            let enrichment =
+                                match checkAnswer with
+                                | FSharpCheckFileAnswer.Succeeded results ->
+                                    ConstructorDiagnostics.fromFileResults parseResults results
+                                | FSharpCheckFileAnswer.Aborted -> ConstructorDiagnostics.empty
+
+                            let nodes, _ = surfaceFcs enrichment allDiags
 
                             // Every surviving diagnostic points at the temp file; surface the
                             // logical name instead of leaking a /tmp path the caller never made.
@@ -11946,13 +12712,14 @@ type internal FcsBridge
                             match n with
                             | :? JsonObject as obj ->
                                 let code = severityCode obj
-                                if code >= 1 && code <= floorRank then Some(n.DeepClone()) else None
+                                if code >= 1 then Some(n.DeepClone()) else None
                             | _ -> None)
                         |> Seq.toArray
                     | _ -> [||]
 
                 let files =
                     nodes
+                    |> Array.filter (fun node -> CheckDiagnostics.severityRank node <= floorRank)
                     |> Array.choose (fun n ->
                         match n["file"] with
                         | :? JsonValue as v -> Some(v.GetValue<string>())
@@ -12091,7 +12858,12 @@ type internal FcsBridge
                                     | None when errorCount > 0 -> "errors", true, None
                                     | None -> "clean", true, None
 
-                                let nodes, files = surfaceFcs allDiags
+                                let enrichment =
+                                    checkedResults
+                                    |> Option.map (ConstructorDiagnostics.fromFileResults parseResults)
+                                    |> Option.defaultValue ConstructorDiagnostics.empty
+
+                                let nodes, files = surfaceFcs enrichment allDiags
 
                                 let responseFields =
                                     [ "projectFileName", jstr projectOptions.ProjectFileName
@@ -12344,11 +13116,11 @@ type internal FcsBridge
                                         [||]
                                         (Some $"Project could not be analyzed: {message}")
                                         ([ ("projectsSwept", jint 1) ] @ blockingFields failure)
-                            | Ok(diags, projFileName, optionsSource) ->
+                            | Ok(diags, projFileName, optionsSource, enrichment) ->
                                 let errorCount, warningCount = countDiagnosticsBySeverity diags
                                 let infoCount = countInfoDiagnostics diags
                                 let verdict = if errorCount > 0 then "errors" else "clean"
-                                let nodes, files = surfaceFcs diags
+                                let nodes, files = surfaceFcs enrichment diags
 
                                 return
                                     build
@@ -12446,6 +13218,7 @@ type internal FcsBridge
                         return invalid $"check could not resolve any .fsproj to check from: {target}"
                     else
                         let allDiags = ResizeArray<FSharpDiagnostic>()
+                        let enrichments = ResizeArray<ConstructorDiagnostics.Enrichment>()
                         let perProject = ResizeArray<JsonNode>()
                         let mutable failCount = 0
                         let mutable unrestoredCount = 0
@@ -12528,8 +13301,9 @@ type internal FcsBridge
                                     | Some(Error CheckTimedOut) ->
                                         deadlineExhausted <- true
                                         addTimedOutProject proj
-                                    | Some(Ok(diags, _, _)) ->
+                                    | Some(Ok(diags, _, _, enrichment)) ->
                                         allDiags.AddRange diags
+                                        enrichments.Add enrichment
                                         let e, w = countDiagnosticsBySeverity diags
                                         // #205: a genuine tally via countInfoDiagnostics on this
                                         // project's own diags — mirrors the top-level infoCount
@@ -12581,7 +13355,8 @@ type internal FcsBridge
                             else
                                 "clean", true, None
 
-                        let nodes, files = surfaceFcs diags
+                        let enrichment = ConstructorDiagnostics.combine enrichments
+                        let nodes, files = surfaceFcs enrichment diags
 
                         return
                             build
@@ -12668,19 +13443,26 @@ type internal FcsBridge
                     if fcsLine < 1 || fcsLine > lines.Length || fcsCol < 0 || fcsCol > lt.Length then
                         None
                     else
-                        match checkResults.GetSymbolUseAtLocation(fcsLine, fcsCol, lt, []) with
-                        | None -> None
-                        | Some su ->
-                            let toolTip =
-                                checkResults.GetToolTip(
-                                    fcsLine,
-                                    fcsCol,
-                                    lt,
-                                    [],
-                                    FSharp.Compiler.Tokenization.FSharpTokenTag.IDENT
-                                )
-
-                            Some(su, toolTip)
+                        // FCS requires the identifier text even for position-based
+                        // lookup. An empty names list silently returns no symbol.
+                        // Share the same span extraction as the public SymbolAtWord path.
+                        wordSpans None lt
+                        |> Array.tryPick (fun (startColumn, endColumn, word) ->
+                            if fcsCol < startColumn || fcsCol > endColumn then
+                                None
+                            else
+                                match checkResults.GetSymbolUseAtLocation(fcsLine, endColumn, lt, [ word ]) with
+                                | None -> None
+                                | Some su ->
+                                    let toolTip =
+                                        checkResults.GetToolTip(
+                                            fcsLine,
+                                            endColumn,
+                                            lt,
+                                            [ word ],
+                                            FSharp.Compiler.Tokenization.FSharpTokenTag.IDENT
+                                        )
+                                    Some(su, toolTip))
 
                 let exactFcsLine = args.line + 1
                 let exactFcsCol = args.character
@@ -14679,6 +15461,26 @@ type internal FcsBridge
 
             // ── Per-member signature/accessibility helpers (reuse the shared kind/acc
             //    helpers; only the bare signature strings are built locally) ──────────
+            let valueSignature (m: FSharpMemberOrFunctionOrValue) =
+                try
+                    let mutableSuffix = if m.IsMutable then " (mutable)" else ""
+
+                    let constraintsSuffix =
+                        m.GenericParameters
+                        |> Seq.choose (fun parameter ->
+                            let constraints = genericParameterConstraintsWith publicApiTypeName parameter
+
+                            if constraints.Length = 0 then
+                                None
+                            else
+                                let renderedConstraints = String.concat ", " constraints
+                                Some $" where {genericParameterName parameter} : {renderedConstraints}")
+                        |> String.concat ""
+
+                    $"{m.DisplayName}: {publicApiTypeName m.FullType}{mutableSuffix}{constraintsSuffix}"
+                with _ ->
+                    try m.DisplayName with _ -> "<unknown>"
+
             let fieldSignature (f: FSharpField) =
                 try
                     $"{f.Name}: {publicApiTypeName f.FieldType}"
@@ -14750,10 +15552,19 @@ type internal FcsBridge
                             let acc = memberAccessibilityString m
 
                             if not isAccessor && not isCompilerGenerated && not isRecordFieldProperty && accPasses acc then
+                                // Module values can compile to CLR getters, but are not
+                                // zero-argument F# functions. IsValue/IsFunction describe
+                                // the type, so a function-valued binding needs the same
+                                // value treatment when it has no declared argument groups.
+                                let isValue =
+                                    try not m.IsMember && m.CurriedParameterGroups.Count = 0 with _ -> false
+
                                 Some
                                     {| name = (try m.DisplayName with _ -> "<unknown>")
-                                       kind = memberKindString m
-                                       signature = memberSignatureWith publicApiTypeName m
+                                       kind = if isValue then "value" else memberKindString m
+                                       signature =
+                                           if isValue then valueSignature m
+                                           else memberSignatureWith publicApiTypeName m
                                        accessibility = acc |}
                             else
                                 None)
@@ -15273,18 +16084,19 @@ type internal FcsBridge
         }
 
     member _.ClearAnalysisCaches() =
-        Interlocked.Increment(&projectUsesCacheGeneration) |> ignore
         Interlocked.Increment(&freshProjectCheckGeneration) |> ignore
         projectResultsCache.Clear()
         // issue #131: a new set_project (or any explicit cache clear) must drop the
         // memoized find sweeps too, so a project switch never serves stale symbol uses.
         // Project options intentionally survive: every fsproj entry is validated against
         // its complete ProjInfo input fingerprint before reuse (issue #150).
-        projectUsesCache.Clear()
+        lock analysisSnapshotGate (fun () ->
+            Interlocked.Increment(&projectUsesCacheGeneration) |> ignore
+            projectUsesCache.Clear()
 
-        // The next project-level analysis must establish a new FCS freshness
-        // boundary as well as repopulating the application caches above.
-        lock analysisSnapshotGate lastAnalysisSnapshotByProject.Clear
+            // Next project-level analysis establishes a fresh FCS boundary.
+            lastAnalysisSnapshotByProject.Clear()
+            previousDependencyKeys.Clear())
 
     /// Returns configuration flags captured at checker creation time, for use by RuntimeStatus.
     member _.CheckerConfig: FcsCheckerConfig =
@@ -15373,6 +16185,12 @@ type internal FcsBridge
         findTargetDiscoveriesInFlight.Values |> Seq.sumBy (fun flight -> flight.WaiterCount)
 
     member _.FindTargetDiscoveryComputeCount = Volatile.Read(&findTargetDiscoveryComputeCount)
+
+    /// Exercise the production counters with synthetic severities, including Hidden
+    /// diagnostics that do not have a stable compiler-emitted regression fixture.
+    member internal _.CountDiagnosticsForTest(diagnostics: FSharpDiagnostic array) =
+        let errors, warnings = countDiagnosticsBySeverity diagnostics
+        errors, warnings, countInfoDiagnostics diagnostics
 
     /// Pure deterministic seam for verifying collision-free discovery key framing.
     member _.CheckDiscoveryKeyForTest(scope: string, target: string, path: string option) =
@@ -17306,7 +18124,7 @@ type internal FcsBridge
                     :> JsonNode
             | Some sweepTarget ->
 
-            let projects = SolutionParsing.listProjects sweepTarget
+            let projects = SolutionParsing.discoverProjects sweepTarget
 
             if projects.Length = 0 then
                 return
@@ -17418,20 +18236,35 @@ type internal FcsBridge
                        Project: string |}
                  >()
 
-            // #100 review: count only projects whose sweep actually succeeded. Reporting
-            // projects.Length while the catch below swallows load failures would tell an
-            // agent "N scanned, 0 dead" when 0 projects were analyzed (unrestored solution).
             let mutable scannedOk = 0
+            let failures = ResizeArray<JsonNode>()
 
-            for fsproj in projects do
+            let recordFailure projectPath kind message =
+                failures.Add(
+                    jobj [ "projectPath", jstr projectPath; "errorKind", jstr kind; "message", jstr message ]
+                    :> JsonNode
+                )
+
+            for project in projects do
+                let fsproj = project.ProjectPath
+                let mutable stage = "project_options_failed"
+
                 try
+                    if project.Status = SolutionParsing.ProjectDiscoveryStatus.Missing then
+                        stage <- "project_missing"
+                        raise (FileNotFoundException("The declared F# project file is missing.", fsproj))
+
                     let projDisplay = Path.GetFileNameWithoutExtension fsproj
                     let! options, _ = this.ResolveFsprojOptions(fsproj)
-
+                    stage <- "sweep_failed"
                     let usesKey = analysisSnapshotKey options
+                    let! allUses, diagnostics = this.ProjectSweepUses(usesKey, options, 120000)
 
-                    let! allUses, _ = this.ProjectSweepUses(usesKey, options, 120000)
-                    scannedOk <- scannedOk + 1
+                    match diagnostics |> Array.tryFind (fun d -> d.Severity = FSharpDiagnosticSeverity.Error) with
+                    | Some diagnostic ->
+                        stage <- "compiler_error"
+                        raise (InvalidOperationException(diagnostic.Message))
+                    | None -> ()
 
                     for u in allUses do
                         let sym = u.Symbol
@@ -17468,10 +18301,17 @@ type internal FcsBridge
                             match fullNameOf sym with
                             | Some fn -> nonDefFullNames.Add fn |> ignore
                             | None -> ()
-                with _ ->
-                    // A project that fails to resolve/check is skipped — the candidate scan
-                    // is best-effort, never a hard failure for one bad project.
-                    ()
+                    scannedOk <- scannedOk + 1
+                with
+                | :? OperationCanceledException as ex -> raise ex
+                | InstallationHealth.StaleToolProcessException _ as ex -> raise ex
+                | ex -> recordFailure fsproj stage ex.Message
+
+            let complete = scannedOk = projects.Length
+            let status =
+                if complete then "succeeded"
+                elif scannedOk > 0 then "partial"
+                else "unknown"
 
             let candidatesAll =
                 defByKey
@@ -17484,6 +18324,7 @@ type internal FcsBridge
                 |> Seq.sortBy (fun v -> v.File, v.StartLine, v.StartCol, v.Name)
                 |> Seq.toArray
 
+            let candidatesAll = if scannedOk = 0 then [||] else candidatesAll
             let total = candidatesAll.Length
             let page = candidatesAll |> Array.truncate maxResults
             let truncated = total > page.Length
@@ -17531,6 +18372,10 @@ type internal FcsBridge
                    else
                        "public symbols are excluded by default (presumed reachable by external callers); pass includePublic=true to include them")
                   "union cases, record fields, and type definitions are NOT analyzed (FCS may under-attribute their pattern/usage sites)" ]
+                @ (if complete then
+                       []
+                   else
+                       [ "Scan incomplete: unscanned projects may contain uses, so all returned candidates are provisional; do not treat an empty list as a clean scan." ])
                 @ (if truncated then
                        [ $"results capped at {maxResults}; {total - page.Length} more candidate(s) not shown — raise maxResults" ]
                    else
@@ -17538,19 +18383,23 @@ type internal FcsBridge
 
             return
                 jobj
-                    [ "status", jstr "succeeded"
-                      // projectsScanned = projects actually analyzed; projectsRequested =
-                      // total in scope. A gap means some projects failed to load (e.g.
-                      // unrestored) and their symbols were NOT considered — do not read
-                      // an empty candidate list as "nothing is dead" when scanned < requested.
+                    [ "status", jstr status
+                      "complete", jbool complete
                       "projectsScanned", jint scannedOk
                       "projectsRequested", jint projects.Length
+                      "projectFailures", JsonArray(failures.ToArray()) :> JsonNode
                       "candidates", JsonArray(page |> Array.map candidateToJson) :> JsonNode
                       "candidateCount", jint total
                       "truncated", jbool truncated
                       "verificationHint",
-                      jstr
-                          "Each candidate has no non-definition use across the swept project(s); verify it with `find` before removing."
+                      jstr (
+                          if complete then
+                              "Each candidate has no non-definition use across the swept project(s); verify it with `find` before removing."
+                          elif scannedOk = 0 then
+                              "No F# project was analyzed. Check projectFailures and retry; no conclusion about unused code is possible."
+                          else
+                              "Candidates are provisional. Fix or include the unscanned projects, then rerun and verify usage with `find` before removing."
+                      )
                       "caveats", JsonArray(caveats |> List.map jstr |> List.toArray) :> JsonNode ]
                 :> JsonNode
         }

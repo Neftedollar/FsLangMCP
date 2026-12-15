@@ -20,10 +20,45 @@ open System.Diagnostics
 open System.Text.Json.Nodes
 open System.Threading.Tasks
 open Xunit
+open FSharp.Compiler.Diagnostics
+open FSharp.Compiler.Text
 open FsLangMcp.Types
 open FsLangMcp.FcsBridge
 open FsLangMcp.LspBridge
 open FsLangMcp.Dispatcher
+
+// #209: pin the actual FCS counters without depending on which informational
+// diagnostics a compiler version emits. Repeated entries must count separately.
+[<Theory>]
+[<InlineData(0, 0, 0, 0)>]
+[<InlineData(1, 0, 0, 0)>]
+[<InlineData(0, 1, 0, 0)>]
+[<InlineData(0, 0, 1, 0)>]
+[<InlineData(0, 0, 0, 1)>]
+[<InlineData(2, 3, 5, 7)>]
+let ``FCS severity counts partition every diagnostic including Hidden``
+    (errorCount: int)
+    (warningCount: int)
+    (infoCount: int)
+    (hiddenCount: int)
+    =
+    let copies severity count =
+        let range = Range.mkRange "Synthetic.fs" (Position.mkPos 1 0) (Position.mkPos 1 1)
+        let diagnostic = FSharpDiagnostic.Create(severity, "Synthetic diagnostic", 1, range)
+        Array.create count diagnostic
+
+    let diagnostics =
+        [| copies FSharpDiagnosticSeverity.Error errorCount
+           copies FSharpDiagnosticSeverity.Warning warningCount
+           copies FSharpDiagnosticSeverity.Info infoCount
+           copies FSharpDiagnosticSeverity.Hidden hiddenCount |]
+        |> Array.concat
+
+    let errors, warnings, infos = FcsBridge().CountDiagnosticsForTest diagnostics
+    Assert.Equal(errorCount, errors)
+    Assert.Equal(warningCount, warnings)
+    Assert.Equal(infoCount + hiddenCount, infos)
+    Assert.Equal(diagnostics.Length, errors + warnings + infos)
 
 // ── Fixture sources ────────────────────────────────────────────────────────────
 
@@ -216,8 +251,71 @@ let private bareCheck: CheckArgs =
       mode = None
       speed = None
       severity = None
+      compact = None
+      maxDiagnostics = None
       projectPath = None
       timeoutMs = None }
+
+// #339: unsupported filters must never look like a filtered clean/errors result.
+[<Theory>]
+[<InlineData("project", "trusted")>]
+[<InlineData("project", "fast")>]
+[<InlineData("workspace", "trusted")>]
+[<InlineData("auto", "trusted")>]
+[<InlineData("auto", "fast")>]
+[<InlineData("file", "fast")>]
+[<InlineData("script", "trusted")>]
+[<InlineData("snippet", "fast")>]
+let ``unsupported fileGlob fails without returning misleading diagnostic evidence`` scope speed : Task =
+    task {
+        let mutable snapshotCalled = false
+        let snapshot expectation =
+            snapshotCalled <- true
+            Task.FromResult(CheckFsacSnapshot.unavailable expectation "must not be called")
+        let! result =
+            FcsBridge().Check(
+                { bareCheck with scope = Some scope; speed = Some speed; fileGlob = Some "**/Series*.fs" },
+                fsacSnapshot = snapshot)
+        Assert.Equal("invalid_args", result["status"].GetValue<string>())
+        Assert.Contains("fileGlob", result["message"].GetValue<string>())
+        Assert.Contains("scope=\"workspace\"", result["message"].GetValue<string>())
+        Assert.Contains("speed=\"fast\"", result["message"].GetValue<string>())
+        Assert.Null(result["verdict"])
+        Assert.Null(result["warningCount"])
+        Assert.Null(result["diagnostics"])
+        Assert.False(snapshotCalled)
+    }
+
+[<Theory>]
+[<InlineData("default")>]
+[<InlineData("file")>]
+[<InlineData("script")>]
+[<InlineData("snippet")>]
+let ``auto fileGlob rejects default trusted speed and nonworkspace targets`` target : Task =
+    task {
+        let request =
+            match target with
+            | "file" -> { bareCheck with speed = Some "fast"; path = Some "Missing.fs" }
+            | "script" -> { bareCheck with speed = Some "fast"; path = Some "Missing.fsx" }
+            | "snippet" -> { bareCheck with speed = Some "fast"; snippet = Some "let value = 1" }
+            | _ -> bareCheck
+        let! result = FcsBridge().Check({ request with fileGlob = Some "**/*.fs" })
+        Assert.Equal("invalid_args", result["status"].GetValue<string>())
+        Assert.Contains("fileGlob", result["message"].GetValue<string>())
+        Assert.Null(result["verdict"])
+    }
+
+[<Fact>]
+let ``auto fileGlob discovery timeout remains unknown`` () : Task =
+    task {
+        let! result =
+            FcsBridge().Check(
+                { bareCheck with speed = Some "fast"; fileGlob = Some "**/*.fs"
+                                 projectPath = Some(Path.Combine(Path.GetTempPath(), "not-discovered.fsproj"))
+                                 timeoutMs = Some 0 })
+        Assert.Equal("unknown", result["verdict"].GetValue<string>())
+        Assert.False(result["analyzed"].GetValue<bool>())
+    }
 
 let private waitForDiscoveryState description predicate =
     task {
@@ -495,9 +593,28 @@ type private BlockedCheckRequests(release: unit -> unit, reset: unit -> unit) =
                 try
                     do! Task.WhenAll(pending)
                 finally
-                    verifyDrained ()
-                    reset ()
+                    try
+                        verifyDrained ()
+                    finally
+                        reset ()
             })
+
+[<Fact>]
+let ``blocked check requests reset the fixture when drain verification fails`` () : Task =
+    task {
+        let mutable released = false
+        let mutable reset = false
+        let requests = new BlockedCheckRequests((fun () -> released <- true), (fun () -> reset <- true))
+        requests.VerifyBeforeReset(fun () -> invalidOp "controlled verification failure")
+
+        let! failure =
+            Assert.ThrowsAsync<InvalidOperationException>(fun () ->
+                (requests :> IAsyncDisposable).DisposeAsync().AsTask())
+
+        Assert.Equal("controlled verification failure", failure.Message)
+        Assert.True(released, "The blocked producer must be released even when verification fails.")
+        Assert.True(reset, "A failed verification must not skip fixture cleanup.")
+    }
 
 [<Fact>]
 let ``fast project check returns unknown when expectation evaluation exhausts the overall timeout`` () : Task =
@@ -640,6 +757,7 @@ let ``trusted workspace overall timeout skips later project loaders`` () : Task 
                 if String.Equals(Path.GetFullPath(path), Path.GetFullPath(projectA), StringComparison.Ordinal) then
                     aStarted.TrySetResult(()) |> ignore
                     do! releaseA.Task
+                    Assert.True(File.Exists(projectA), "The fixture must outlive the retained A producer.")
                     return raise (InvalidOperationException("controlled A completion"))
                 else
                     bStarted.TrySetResult(()) |> ignore
@@ -649,31 +767,50 @@ let ``trusted workspace overall timeout skips later project loaders`` () : Task 
 
         let bridge = FcsBridge(projectEvaluationBeforeLoadOverride = controlledLoad)
 
-        try
-            let checkTask =
-                bridge.Check(
-                    { bareCheck with
-                        scope = Some "workspace"
-                        speed = Some "trusted"
-                        projectPath = Some root
-                        timeoutMs = Some 300 }
-                )
+        use requests =
+            new BlockedCheckRequests(
+                (fun () -> releaseA.TrySetResult(()) |> ignore),
+                (fun () ->
+                    if Directory.Exists root then
+                        Directory.Delete(root, true))
+            )
 
-            do! aStarted.Task.WaitAsync(TestTiming.watchdog (TimeSpan.FromSeconds(1.0)))
-            let! result = checkTask.WaitAsync(TestTiming.watchdog (TimeSpan.FromSeconds(2.0)))
+        // Establish the blocked producer before starting the caller's 300ms budget.
+        // The seed owns its completion, including when an assertion fails.
+        let seed = bridge.GetEvaluatedProjectSnapshot(projectA) |> requests.Track
+        do! aStarted.Task.WaitAsync(TestTiming.watchdog (TimeSpan.FromSeconds(1.0)))
 
-            Assert.Equal("unknown", gs result "verdict")
-            Assert.False(gb result "analyzed")
-            Assert.Equal(2, gi result "timedOutCount")
-            Assert.False(bStarted.Task.IsCompleted, "The next workspace project must be skipped after deadline expiry.")
-            Assert.Equal(1L, bridge.ProjectEvaluationStartedCount)
-            Assert.Equal(0L, bridge.ProjectTypeCheckStartCount)
-            Assert.Contains("overall", (gs result "reason").ToLowerInvariant())
-        finally
-            releaseA.TrySetResult(()) |> ignore
+        requests.VerifyBeforeReset(fun () ->
+            Assert.Equal(Error "controlled A completion", seed.Result)
+            Assert.Equal(0, bridge.ProjectEvaluationActiveCount)
+            Assert.Equal(0, bridge.ProjectOptionsInFlightCount))
 
-            if Directory.Exists root then
-                Directory.Delete(root, true)
+        let checkTask =
+            bridge.Check(
+                { bareCheck with
+                    scope = Some "workspace"
+                    speed = Some "trusted"
+                    projectPath = Some root
+                    timeoutMs = Some 300 }
+            )
+            |> requests.Track
+
+        let! result = checkTask.WaitAsync(TestTiming.watchdog (TimeSpan.FromSeconds(2.0)))
+
+        Assert.Equal("unknown", gs result "verdict")
+        Assert.False(gb result "analyzed")
+        Assert.Equal(2, gi result "timedOutCount")
+        Assert.False(bStarted.Task.IsCompleted, "The next workspace project must be skipped after deadline expiry.")
+        Assert.Equal(1L, bridge.ProjectEvaluationStartedCount)
+        Assert.Equal(0L, bridge.ProjectTypeCheckStartCount)
+        Assert.Contains("overall", (gs result "reason").ToLowerInvariant())
+
+        releaseA.TrySetResult(()) |> ignore
+        let! seededResult = seed.WaitAsync(TestTiming.watchdog (TimeSpan.FromSeconds(2.0)))
+        Assert.Equal(Error "controlled A completion", seededResult)
+        Assert.Equal(0, bridge.ProjectEvaluationActiveCount)
+        Assert.Equal(0, bridge.ProjectOptionsInFlightCount)
+        Assert.False(bStarted.Task.IsCompleted, "Draining A must not start the expired caller's next project.")
     }
 
 // ─────────────────────────────────────────────────────────────────────────────────
@@ -2596,6 +2733,38 @@ type CheckTests(fx: CheckFixture) =
             Assert.Equal(0, gi result "missingFileCount")
             Assert.Equal(1, gi result "staleFileCount")
             Assert.Contains("stale", (gs result "reason").ToLowerInvariant())
+        }
+
+    [<Fact>]
+    member _.``project fileGlob cannot disguise unrelated real warnings as selected diagnostics``() : Task =
+        task {
+            Assert.True(fx.BetaBuildExitCode = 0, fx.BetaBuildLog)
+            let bridge = FcsBridge()
+            let request =
+                { bareCheck with scope = Some "project"; projectPath = Some fx.BetaFsproj
+                                 severity = Some "warning" }
+            let! unfiltered = bridge.Check(request)
+            Assert.Equal("clean", gs unfiltered "verdict")
+            Assert.True(gi unfiltered "warningCount" > 0)
+            Assert.True(gi unfiltered "totalDiagnostics" > 0)
+            Assert.True(gi unfiltered "diagnosticsFileCount" > 0)
+            Assert.NotEmpty(unfiltered["diagnostics"].AsArray())
+            let! filtered = bridge.Check({ request with fileGlob = Some "**/Series*.fs" })
+            Assert.Equal("invalid_args", gs filtered "status")
+            for field in ["verdict"; "warningCount"; "totalDiagnostics"; "diagnosticsFileCount"; "files"; "diagnostics"] do
+                Assert.Null(filtered[field])
+        }
+
+    [<Fact>]
+    member _.``auto fileGlob rejects a project but preserves a fast workspace filter``() : Task =
+        task {
+            let bridge = FcsBridge()
+            let request = { bareCheck with speed = Some "fast"; fileGlob = Some "**/Main.fs" }
+            let! project = bridge.Check({ request with projectPath = Some fx.ProbeFsproj })
+            Assert.Equal("invalid_args", gs project "status")
+            let! expectation = captureFastExpectation bridge { request with projectPath = Some fx.Root }
+            Assert.Equal("workspace", expectation.Scope)
+            Assert.Equal(Some "**/Main.fs", expectation.FileGlob)
         }
 
     [<Fact>]

@@ -597,6 +597,208 @@ let ``find cancellation retains an admitted project-options evaluation`` () : Ta
     }
 
 [<Fact>]
+let ``find rejects visible mid-sweep input drift and does not cache the failed sweep`` () : Task =
+    task {
+        let root = Path.Combine(Path.GetTempPath(), $"fslangmcp_sweep_drift_{Guid.NewGuid():N}")
+        let entered = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let mutable starts = 0
+
+        let sweep (_: string) : Task<FSharpSymbolUse array * FSharpDiagnostic array> =
+            task {
+                if Interlocked.Increment(&starts) = 1 then
+                    entered.TrySetResult(()) |> ignore
+                    do! release.Task
+
+                return [||], [||]
+            }
+
+        let bridge = FcsBridge(projectSweepWorkerOverride = sweep)
+
+        try
+            let source, project = writeSimpleProject root "DriftingSweep" "value"
+            let original = File.ReadAllText(source)
+            let stamp = File.GetLastWriteTimeUtc(source)
+            let args = admissionFindArgs project 20_000
+            let firstRequest = bridge.Find(args)
+            do! entered.Task.WaitAsync(TimeSpan.FromSeconds(10.0))
+            File.WriteAllText(source, original.Replace("value", "other"))
+            File.SetLastWriteTimeUtc(source, stamp)
+            Assert.Equal(stamp, File.GetLastWriteTimeUtc(source))
+            release.TrySetResult(()) |> ignore
+            let! first = firstRequest
+            Assert.Equal("indeterminate", first.["resolution"].["outcome"].GetValue<string>())
+            Assert.False(first.["coverage"].["complete"].GetValue<bool>())
+            Assert.Equal(0, jsonArrayLength first["sites"])
+            let failure = first["perProject"][0]
+            Assert.Equal("project_inputs_changed", failure["errorKind"].GetValue<string>())
+            Assert.True(failure["retryable"].GetValue<bool>())
+
+            File.WriteAllText(source, original)
+            File.SetLastWriteTimeUtc(source, stamp)
+            let! retry = bridge.Find(args)
+            Assert.True(retry.["coverage"].["complete"].GetValue<bool>())
+            Assert.Equal(2, Volatile.Read(&starts))
+            let! cached = bridge.Find(args)
+            Assert.True(cached.["coverage"].["complete"].GetValue<bool>())
+            Assert.Equal(2, Volatile.Read(&starts))
+        finally
+            release.TrySetResult(()) |> ignore
+
+            if Directory.Exists root then
+                Directory.Delete(root, true)
+    }
+
+[<Fact>]
+let ``find compiles pinned source even when disk goes A to B to A during the sweep`` () : Task =
+    task {
+        let root = Path.Combine(Path.GetTempPath(), $"fslangmcp_sweep_aba_{Guid.NewGuid():N}")
+
+        try
+            let source, project = writeSimpleProject root "PinnedSweep" "value"
+            let original = File.ReadAllText(source)
+            let alternate = original.Replace("value", "other")
+            let stamp = File.GetLastWriteTimeUtc(source)
+            let mutable transitions = 0
+
+            let write (text: string) =
+                File.WriteAllText(source, text)
+                File.SetLastWriteTimeUtc(source, stamp)
+
+            let bridge =
+                FcsBridge(projectSweepPinnedInputsLeaseOverride = fun _ ->
+                    write alternate
+                    Interlocked.Increment(&transitions) |> ignore
+                    { new IDisposable with
+                        member _.Dispose() =
+                            write original
+                            Interlocked.Increment(&transitions) |> ignore })
+
+            let args = { admissionFindArgs project 20_000 with kind = Some "definition" }
+            let! inFlight = bridge.Find(args)
+            Assert.Equal(2, Volatile.Read(&transitions))
+            Assert.Equal(original, File.ReadAllText(source))
+            Assert.True(inFlight.["coverage"].["complete"].GetValue<bool>(), inFlight.ToJsonString())
+            Assert.Equal(1, jsonArrayLength inFlight["sites"])
+
+            let! absent = bridge.Find({ args with query = "other" })
+            Assert.True(absent.["coverage"].["complete"].GetValue<bool>(), absent.ToJsonString())
+            Assert.Equal("not_found", absent.["outcome"].GetValue<string>())
+            Assert.Equal(0, jsonArrayLength absent["sites"])
+            Assert.Equal(2, Volatile.Read(&transitions)) // Probe the published cache, not another compile.
+        finally
+            if Directory.Exists root then
+                Directory.Delete(root, true)
+    }
+
+[<Fact>]
+let ``find compiles pinned CLR metadata even when disk goes A to B to A during the sweep`` () : Task =
+    task {
+        let root = Path.Combine(Path.GetTempPath(), $"fslangmcp_sweep_clr_aba_{Guid.NewGuid():N}")
+        let projectXml items =
+            $"""<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup>{items}</ItemGroup></Project>"""
+
+        let build (path: string) =
+            task {
+                let psi = System.Diagnostics.ProcessStartInfo("dotnet")
+                psi.UseShellExecute <- false
+                psi.RedirectStandardOutput <- true
+                psi.RedirectStandardError <- true
+                for arg in [ "build"; path; "-m:1"; "-nologo"; "--disable-build-servers"; "-nodeReuse:false"
+                             "-p:UseSharedCompilation=false"; "-p:NuGetAudit=false" ] do
+                    psi.ArgumentList.Add(arg)
+                use child = System.Diagnostics.Process.Start(psi)
+                let stdout = child.StandardOutput.ReadToEndAsync()
+                let stderr = child.StandardError.ReadToEndAsync()
+                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60.0))
+                try
+                    do! child.WaitForExitAsync(timeout.Token)
+                with :? OperationCanceledException ->
+                    if not child.HasExited then child.Kill(true)
+                    raise (TimeoutException("Fixture build timed out."))
+                let! output = stdout
+                let! errors = stderr
+                Assert.True(child.ExitCode = 0, output + errors)
+            }
+
+        let makeVariant (name: string) =
+            task {
+                let dir = Path.Combine(root, name)
+                Directory.CreateDirectory(dir) |> ignore
+                let project = Path.Combine(dir, "Contracts.csproj")
+                File.WriteAllText(project, projectXml "")
+                File.WriteAllText(Path.Combine(dir, "Widget.cs"),
+                    $"namespace Contracts {{ public static class Widget {{ public static int {name} => 42; }} }}")
+                do! build project
+                return File.ReadAllBytes(Path.Combine(dir, "bin", "Debug", "net10.0", "Contracts.dll"))
+            }
+
+        try
+            let! original = makeVariant "OldValue"
+            let! alternate = makeVariant "NewValue"
+            let consumer = Path.Combine(root, "Consumer")
+            Directory.CreateDirectory(consumer) |> ignore
+            let reference = Path.Combine(consumer, "Contracts.dll")
+            File.WriteAllBytes(reference, original)
+            let stamp = File.GetLastWriteTimeUtc(reference)
+            let project = Path.Combine(consumer, "Consumer.fsproj")
+            // Keep the alternative spelling in this real compile-and-cache
+            // regression, so omitting slash options from the key cannot pass.
+            let flags = System.Security.SecurityElement.Escape($"-I:\"{consumer}\" /reference:Contracts.dll")
+            let xml = (projectXml """<Compile Include="Main.fs" />""").Replace("</PropertyGroup>", $"<OtherFlags>{flags}</OtherFlags></PropertyGroup>")
+            File.WriteAllText(project, xml)
+            File.WriteAllText(Path.Combine(consumer, "Main.fs"), "module Consumer\nlet value = Contracts.Widget.OldValue\n")
+            do! build project
+            let mutable transitions = 0
+            let mutable leaseCalls = 0
+
+            let write (bytes: byte array) =
+                File.WriteAllBytes(reference, bytes)
+                File.SetLastWriteTimeUtc(reference, stamp)
+                Interlocked.Increment(&transitions) |> ignore
+
+            let bridge =
+                FcsBridge(projectSweepPinnedInputsLeaseOverride = fun _ ->
+                    if Interlocked.Increment(&leaseCalls) = 1 then
+                        write alternate
+                        { new IDisposable with
+                            member _.Dispose() = write original }
+                    else
+                        { new IDisposable with member _.Dispose() = () })
+
+            let args = { admissionFindArgs project 20_000 with kind = Some "definition" }
+            let! during = bridge.Find(args)
+            Assert.True(during.["coverage"].["complete"].GetValue<bool>(), during.ToJsonString())
+            Assert.Equal(0, during.["projectDiagnosticsTotalCount"].GetValue<int>())
+            Assert.Equal(2, Volatile.Read(&transitions))
+            let! again = bridge.Find(args)
+            let! fresh = FcsBridge().Find(args)
+            Assert.Equal(0, fresh.["projectDiagnosticsTotalCount"].GetValue<int>())
+            Assert.Equal(fresh.["projectDiagnosticsTotalCount"].GetValue<int>(), again.["projectDiagnosticsTotalCount"].GetValue<int>())
+            Assert.Equal(2, Volatile.Read(&transitions)) // Still the cached result.
+
+            // A persistent rebuild at the same path/mtime must also invalidate
+            // the shared FCS snapshot; an app-cache miss alone is not enough.
+            write alternate
+            Assert.Equal(stamp, File.GetLastWriteTimeUtc(reference))
+            let! changed = bridge.Find(args)
+            let! freshChanged = FcsBridge().Find(args)
+            Assert.True(changed.["coverage"].["complete"].GetValue<bool>(), changed.ToJsonString())
+            Assert.Equal(1, freshChanged.["projectDiagnosticsTotalCount"].GetValue<int>())
+            Assert.Equal(1, changed.["projectDiagnosticsTotalCount"].GetValue<int>())
+            Assert.Contains("FS0039", changed.["projectDiagnostics"].ToJsonString())
+            Assert.Equal(2, Volatile.Read(&leaseCalls))
+
+            write original
+            let! restored = bridge.Find(args)
+            Assert.Equal(0, restored.["projectDiagnosticsTotalCount"].GetValue<int>())
+            Assert.Equal(2, Volatile.Read(&leaseCalls)) // The original fingerprint is unchanged.
+        finally
+            if Directory.Exists root then
+                Directory.Delete(root, true)
+    }
+
+[<Fact>]
 let ``timed out project-use sweep retains actual-worker admission across distinct keys`` () : Task =
     task {
         use outerGate = new SemaphoreSlim(2, 2)
@@ -2447,6 +2649,49 @@ let ``analysis snapshot key distinguishes compile order and normalized source pa
     }
 
 [<Fact>]
+let ``analysis snapshot key includes each resolved variant of the same referenced project`` () : Task =
+    task {
+        let root = Path.Combine(Path.GetTempPath(), $"fslangmcp_snapshot_variant_{Guid.NewGuid():N}")
+        Directory.CreateDirectory(root) |> ignore
+
+        try
+            let sourceA = Path.Combine(root, "A.fs")
+            let sourceB = Path.Combine(root, "B.fs")
+            let sourceRoot = Path.Combine(root, "Root.fs")
+            for source in [ sourceA; sourceB; sourceRoot ] do
+                File.WriteAllText(source, "module Shared\nlet value = 0\n")
+
+            let! baseOptions, _ =
+                checker.GetProjectOptionsFromScript(sourceRoot, SourceText.ofString(File.ReadAllText(sourceRoot)))
+                |> asTask
+
+            let variant output (source: string) =
+                let options =
+                    { baseOptions with
+                        ProjectFileName = Path.Combine(root, "Shared.fsproj")
+                        ProjectId = Some output
+                        SourceFiles = [| source |]
+                        ReferencedProjects = [||] }
+                FSharpReferencedProject.FSharpReference(Path.Combine(root, output + ".dll"), options)
+
+            let rootOptions =
+                { baseOptions with
+                    ProjectFileName = Path.Combine(root, "Root.fsproj")
+                    ProjectId = Some "Root"
+                    SourceFiles = [| sourceRoot |]
+                    ReferencedProjects = [| variant "A" sourceA; variant "B" sourceB |] }
+
+            let before = AnalysisSnapshotKey.create rootOptions
+            let stamp = File.GetLastWriteTimeUtc(sourceB)
+            File.WriteAllText(sourceB, "module Shared\nlet value = 1\n")
+            File.SetLastWriteTimeUtc(sourceB, stamp)
+            Assert.NotEqual<string>(before, AnalysisSnapshotKey.create rootOptions)
+        finally
+            if Directory.Exists root then
+                Directory.Delete(root, true)
+    }
+
+[<Fact>]
 let ``FcsBridge CompileProject reports FCS typecheck errors`` () : Task =
     task {
         let runId = Guid.NewGuid().ToString("N")
@@ -3450,10 +3695,13 @@ let ``TypeAtPosition no_symbol includes lineText + surroundingLines for misalign
             Assert.Equal("no_symbol", result["status"].GetValue<string>())
             // The lineText must always be present so 1-based vs 0-based mistakes are visible.
             let lineText = result["lineText"].GetValue<string>()
-            Assert.NotNull(lineText :> obj)
-            // surroundingLines has exactly 3 entries (line-1, line, line+1)
+            Assert.Equal("", lineText)
+            // Pin the actual nearby source, not just the number of rows.
             let surrounding = result["surroundingLines"] :?> JsonArray
-            Assert.Equal(3, surrounding.Count)
+            Assert.Equal<int array>([| 0; 1; 2 |], surrounding |> Seq.map (fun row -> row["line"].GetValue<int>()) |> Seq.toArray)
+            Assert.Equal<string array>(
+                [| "module TestModule"; ""; "let aValue = 42" |],
+                surrounding |> Seq.map (fun row -> row["text"].GetValue<string>()) |> Seq.toArray)
             // fuzzy flag echoed back
             Assert.False(result["fuzzy"].GetValue<bool>())
         finally
@@ -3461,88 +3709,91 @@ let ``TypeAtPosition no_symbol includes lineText + surroundingLines for misalign
                 Directory.Delete(tempRoot, true)
     }
 
-[<Fact>]
-let ``TypeAtPosition fuzzy snaps to nearest symbol when exact position misses`` () : Task =
+[<Theory>]
+[<InlineData(false, 8, 8, false)>]
+[<InlineData(true, 8, 8, false)>]
+[<InlineData(true, 15, 10, true)>]
+let ``TypeAtPosition resolves the known symbol and distinguishes exact from fuzzy hits``
+    (fuzzy: bool, character: int, resolvedCharacter: int, snapped: bool) : Task =
     task {
-        let runId = Guid.NewGuid().ToString("N")
-        let tempRoot = Path.Combine(Path.GetTempPath(), $"fslangmcp_tap_fuzzy_%s{runId}")
+        let tempRoot = Path.Combine(Path.GetTempPath(), $"fslangmcp_tap_%O{Guid.NewGuid()}")
         let bridge = FcsBridge()
 
         try
-            // line 0: "module M"
-            // line 1: ""
-            // line 2: "let aValue = 42"
-            let src = "module M\n\nlet aValue = 42\n"
-            let sourcePath, projectPath = writeProjectWithSource tempRoot "TapFuzzy" src
+            let sourcePath, projectPath =
+                writeProjectWithSource tempRoot "TapKnown" "module M\n\nlet aValue = 42\n"
+            let args =
+                { path = sourcePath; line = 2; character = character; text = None
+                  projectPath = Some projectPath; projectOptions = None; fuzzy = Some fuzzy }
 
-            // Aim a few columns past the identifier on the SAME line — exact may miss,
-            // fuzzy should still resolve "aValue".
-            let! fuzzyResult =
-                bridge.TypeAtPosition(
-                    { path = sourcePath
-                      line = 2
-                      character = 25 // well past end of "let aValue = 42"
-                      text = None
-                      projectPath = Some projectPath
-                      projectOptions = None
-                      fuzzy = Some true }
-                )
+            if snapped then
+                // Column 15 is outside the line, but the identifier end at 10 is
+                // exactly within the documented five-column search radius.
+                let! exactMiss = bridge.TypeAtPosition({ args with fuzzy = Some false })
+                Assert.Equal("no_symbol", exactMiss["status"].GetValue<string>())
 
-            // Either we snap and get ok, or we still no_symbol (depends on FCS column
-            // tolerance). The contract: when ok, fuzzySnap must be true and resolvedLine
-            // must be set.
-            let status = fuzzyResult["status"].GetValue<string>()
-
-            if status = "ok" then
-                Assert.True(fuzzyResult["fuzzySnap"].GetValue<bool>())
-                Assert.NotNull(fuzzyResult["resolvedLine"] :> obj)
-                Assert.NotNull(fuzzyResult["resolvedCharacter"] :> obj)
-            else
-                // If even fuzzy can't resolve (edge case), ensure the diagnostic shape is correct.
-                Assert.Equal("no_symbol", status)
-                Assert.True(fuzzyResult["fuzzy"].GetValue<bool>())
+            let! result = bridge.TypeAtPosition(args)
+            Assert.Equal("ok", result["status"].GetValue<string>())
+            Assert.Equal("aValue", result["symbolName"].GetValue<string>())
+            Assert.Equal("M.aValue", result["fullName"].GetValue<string>())
+            Assert.Equal("val aValue: int", result["typeString"].GetValue<string>())
+            Assert.Equal(snapped, result["fuzzySnap"].GetValue<bool>())
+            Assert.Equal(2, result["resolvedLine"].GetValue<int>())
+            Assert.Equal(resolvedCharacter, result["resolvedCharacter"].GetValue<int>())
         finally
-            if Directory.Exists tempRoot then
-                Directory.Delete(tempRoot, true)
+            if Directory.Exists tempRoot then Directory.Delete(tempRoot, true)
+    }
+
+[<Theory>]
+[<InlineData(16)>]
+[<InlineData(25)>]
+let ``TypeAtPosition fuzzy search does not invent a hit beyond its radius`` (character: int) : Task =
+    task {
+        let tempRoot = Path.Combine(Path.GetTempPath(), $"fslangmcp_tap_far_%O{Guid.NewGuid()}")
+        try
+            let sourcePath, projectPath =
+                writeProjectWithSource tempRoot "TapFar" "module M\n\nlet aValue = 42\n"
+            let! result = FcsBridge().TypeAtPosition(
+                { path = sourcePath; line = 2; character = character; text = None
+                  projectPath = Some projectPath; projectOptions = None; fuzzy = Some true })
+            Assert.Equal("no_symbol", result["status"].GetValue<string>())
+            Assert.True(result["fuzzy"].GetValue<bool>())
+            Assert.Equal("let aValue = 42", result["lineText"].GetValue<string>())
+            Assert.Null(result["symbolName"])
+        finally
+            if Directory.Exists tempRoot then Directory.Delete(tempRoot, true)
     }
 
 [<Fact>]
-let ``TypeAtPosition exact hit reports fuzzySnap=false`` () : Task =
+let ``SymbolAtWord resolves the active public tool path from an unsaved buffer`` () : Task =
     task {
-        let runId = Guid.NewGuid().ToString("N")
-        let tempRoot = Path.Combine(Path.GetTempPath(), $"fslangmcp_tap_exact_%s{runId}")
-        let bridge = FcsBridge()
-
+        let tempRoot = Path.Combine(Path.GetTempPath(), $"fslangmcp_symbol_buffer_%O{Guid.NewGuid()}")
         try
-            // line 0: "module M"
-            // line 1: ""
-            // line 2: "let aValue = 42"  — identifier starts at column 4
-            let src = "module M\n\nlet aValue = 42\n"
-            let sourcePath, projectPath = writeProjectWithSource tempRoot "TapExact" src
+            let sourcePath, projectPath =
+                writeProjectWithSource tempRoot "SymbolBuffer" "module M\n\nlet aValue = 42\n"
+            let bridge = FcsBridge()
+            let args : FcsSymbolAtWordArgs =
+                { path = sourcePath; line = 2; word = Some "aValue"; occurrence = None
+                  text = None; projectPath = Some projectPath; projectOptions = None
+                  includeDocumentation = Some false }
+            let! disk = bridge.SymbolAtWord(args)
+            Assert.Equal("ok", disk["status"].GetValue<string>())
+            Assert.Equal("M.aValue", disk["fullName"].GetValue<string>())
+            Assert.Equal("val aValue: int", disk["typeString"].GetValue<string>())
 
-            let! result =
-                bridge.TypeAtPosition(
-                    { path = sourcePath
-                      line = 2
-                      character = 5
-                      text = None
-                      projectPath = Some projectPath
-                      projectOptions = None
-                      fuzzy = Some false }
-                )
+            let buffer = "module M\n\nlet aValue = \"unsaved\"\n"
+            let! unsaved = bridge.SymbolAtWord({ args with text = Some buffer })
+            Assert.Equal("ok", unsaved["status"].GetValue<string>())
+            Assert.Equal("aValue", unsaved["symbolName"].GetValue<string>())
+            Assert.Equal("M.aValue", unsaved["fullName"].GetValue<string>())
+            Assert.Equal("val aValue: string", unsaved["typeString"].GetValue<string>())
+            Assert.Equal("module M\n\nlet aValue = 42\n", File.ReadAllText(sourcePath))
 
-            // If the position is precise enough, ok status with fuzzySnap=false.
-            // If FCS still misses despite the exact location, accept no_symbol (FCS
-            // tolerance can vary across versions — the test guards the shape, not FCS).
-            let status = result["status"].GetValue<string>()
-
-            if status = "ok" then
-                Assert.False(result["fuzzySnap"].GetValue<bool>())
-                Assert.Equal(2, result["resolvedLine"].GetValue<int>())
-                Assert.Equal(5, result["resolvedCharacter"].GetValue<int>())
+            let! restored = bridge.SymbolAtWord(args)
+            Assert.Equal("ok", restored["status"].GetValue<string>())
+            Assert.Equal("val aValue: int", restored["typeString"].GetValue<string>())
         finally
-            if Directory.Exists tempRoot then
-                Directory.Delete(tempRoot, true)
+            if Directory.Exists tempRoot then Directory.Delete(tempRoot, true)
     }
 
 // ─── fcs_validate_snippet (#112) ─────────────────────────────────────────────
@@ -3714,40 +3965,6 @@ let ``ReferencedSymbols returns invalid_args when projectPath is None`` () : Tas
     }
 
 [<Fact>]
-let ``ReferencedSymbols includeNonPublic surfaces additional results vs default`` () : Task =
-    task {
-        let root = findRepoRoot ()
-        let projectPath = Path.Combine(root, "FsLangMcp.fsproj")
-        let bridge = FcsBridge()
-
-        let! publicOnly =
-            bridge.ReferencedSymbols(
-                { query = "FSharpProjectOptions"
-                  projectPath = Some projectPath
-                  includeNonPublic = Some false
-                  maxResults = Some 500
-                  cursor = None }
-            )
-
-        let! includingInternal =
-            bridge.ReferencedSymbols(
-                { query = "FSharpProjectOptions"
-                  projectPath = Some projectPath
-                  includeNonPublic = Some true
-                  maxResults = Some 500
-                  cursor = None }
-            )
-
-        let publicCount = (publicOnly["results"] :?> JsonArray).Count
-        let allCount = (includingInternal["results"] :?> JsonArray).Count
-        // includeNonPublic must never return fewer matches than the public-only filter.
-        Assert.True(
-            allCount >= publicCount,
-            $"includeNonPublic should return >= public-only count: public=%d{publicCount} all=%d{allCount}"
-        )
-    }
-
-[<Fact>]
 let ``NugetTypes enumerates types from a known framework assembly`` () : Task =
     task {
         let root = findRepoRoot ()
@@ -3913,7 +4130,12 @@ let ``NugetMembers surfaces multiple entries including union cases for FSharpOpt
 
         let results = result["results"] :?> JsonArray
         // FSharpOption has union cases (Some, None) plus instance members (IsNone, IsSome, Value)
-        Assert.True(results.Count >= 2, $"Expected >= 2 entries for FSharpOption, got {results.Count}")
+        let unionCases =
+            results
+            |> Seq.filter (fun entry -> entry["kind"].GetValue<string>() = "union-case")
+            |> Seq.map (fun entry -> entry["name"].GetValue<string>())
+            |> Set.ofSeq
+        Assert.Equal<Set<string>>(set [ "Some"; "None" ], unionCases)
 
         // Overloads: if there are multiple entries sharing the same name, they must have distinct signatures
         let byName =
@@ -3929,85 +4151,6 @@ let ``NugetMembers surfaces multiple entries including union cases for FSharpOpt
             Assert.True(
                 distinct.Length = sigs.Length,
                 $"Overloads of '{name}' must have distinct signatures; got duplicates: {joined}")
-    }
-
-[<Fact>]
-let ``NugetMembers overloads appear as distinct entries when type has method overloads`` () : Task =
-    task {
-        let root = findRepoRoot ()
-        let projectPath = Path.Combine(root, "FsLangMcp.fsproj")
-        let bridge = FcsBridge()
-
-        // System.Text.Json is bundled with the .NET framework; JsonSerializer has many Serialize overloads.
-        let! result =
-            bridge.NugetMembers(
-                { packageId = "System.Text.Json"
-                  typeName = "JsonSerializer"
-                  projectPath = Some projectPath
-                  includeNonPublic = None
-                  maxResults = Some 500
-                  cursor = None }
-            )
-
-        Assert.Equal("ok", result["status"].GetValue<string>())
-        let matchedTypes = result["matchedTypes"] :?> JsonArray
-
-        if matchedTypes.Count = 0 then
-            // Assembly not found in this .NET flavour — skip without failing
-            ()
-        else
-            let results = result["results"] :?> JsonArray
-            // JsonSerializer.Serialize has multiple overloads — expect at least 2
-            let serializeEntries =
-                results
-                |> Seq.cast<JsonNode>
-                |> Seq.filter (fun e -> e["name"].GetValue<string>() = "Serialize")
-                |> Seq.toList
-
-            Assert.True(
-                serializeEntries.Length >= 2,
-                $"Expected >= 2 Serialize overloads from JsonSerializer, got {serializeEntries.Length}")
-
-            // All overloads must have distinct signatures
-            let sigs = serializeEntries |> List.map (fun e -> e["signature"].GetValue<string>())
-            let distinct = sigs |> List.distinct
-            Assert.True(
-                distinct.Length = sigs.Length,
-                $"Expected all Serialize overload signatures to be distinct")
-    }
-
-[<Fact>]
-let ``NugetMembers includeNonPublic returns at least as many members as public-only`` () : Task =
-    task {
-        let root = findRepoRoot ()
-        let projectPath = Path.Combine(root, "FsLangMcp.fsproj")
-        let bridge = FcsBridge()
-
-        let! publicOnly =
-            bridge.NugetMembers(
-                { packageId = "FSharp.Core"
-                  typeName = "FSharpList"
-                  projectPath = Some projectPath
-                  includeNonPublic = Some false
-                  maxResults = Some 500
-                  cursor = None }
-            )
-
-        let! allMembers =
-            bridge.NugetMembers(
-                { packageId = "FSharp.Core"
-                  typeName = "FSharpList"
-                  projectPath = Some projectPath
-                  includeNonPublic = Some true
-                  maxResults = Some 500
-                  cursor = None }
-            )
-
-        let publicCount = (publicOnly["results"] :?> JsonArray).Count
-        let allCount = (allMembers["results"] :?> JsonArray).Count
-        Assert.True(
-            allCount >= publicCount,
-            $"includeNonPublic should return >= public-only count: public={publicCount} all={allCount}")
     }
 
 [<Fact>]

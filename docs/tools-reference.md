@@ -8,7 +8,7 @@ toc:
 
 FsLangMCP exposes 35 tools over MCP stdio, grouped below by intent. Start with `find` and `check` — they cover the two most common agent questions ("where is X?" and "did my edit compile?"). The other 33 tools provide deeper access to specific compiler, LSP, and project capabilities.
 
-All positions (`line`, `character`) are **0-based**. `projectPath` is optional on most tools after `set_project` — it falls back to the active project.
+Input positions (`line`, `character`) are **0-based**. FCS output ranges may use 1-based lines; see each tool's response contract. `projectPath` is optional on most tools after `set_project` — it falls back to the active project.
 
 Arguments are **strictly typed JSON** (since v0.15.0): string-encoded scalars such as `"42"` or `"true"` are not coerced into numeric or boolean fields and fail with a structured invalid-arguments error. Send `42` and `true`, not their quoted forms.
 
@@ -110,7 +110,11 @@ write as a read. `fieldRead` counts in `breakdown` drop accordingly; the new
 `fieldSetMutation` / `fieldPattern` counters make up the difference.
 
 **Absence contract:** inspect `outcome` and `coverage.complete`. A complete miss returns
-`outcome="not_found"` and `resolution.matched=false`. A failed/timed-out/busy project makes absence
+`outcome="not_found"` and `resolution.matched=false`. An exact definition lookup with zero
+source sites can instead return the additive `outcome="external_definition"` and
+`resolution.matched=true` when FCS observed one unambiguous referenced non-F# type. Read
+`resolution.externalDefinition` for identity and the referenced-API route.
+A failed/timed-out/busy project makes absence
 indeterminate (`status="unknown"`, `outcome="indeterminate"`, `matched=null`); positive results
 from an incomplete sweep return `status="partial"`. A busy `perProject` entry carries
 `errorKind="fcs_worker_busy"` and `retryable=true`; `projectsBusy` keeps it separate from failures.
@@ -151,8 +155,8 @@ are outside this contract. Sampling precedes the last production size-check seri
 transport, so these are diagnostics rather than latency guarantees. `cacheState.projectOptions`
 and `cacheState.projectUses` each expose request-observed `hits`, `misses`, `incomplete`, and
 `state`; they do not describe FCS-internal caches. A warm hit can skip base compiler work, while
-kind narrowing alone cannot remove a cold FCS check. The first sweep after `set_project` can be
-much slower than subsequent searches over unchanged projects; FSAC readiness/index warmth does
+kind narrowing alone cannot remove a cold FCS check. The first sweep in a new selection or after
+a restart can be much slower than subsequent searches over unchanged projects; FSAC readiness/index warmth does
 not establish FCS project-use cache warmth. See the measured example and caveats in
 [Cost and cache evidence](tools-detailed.md#cost-and-cache-evidence). Later projects receive only
 the remaining shared timeout budget.
@@ -181,12 +185,14 @@ metadata, or before changing query, scope, project, path, or position.
 project-bound FSAC coverage before it can return `clean`.
 
 **Key args:**
-- `scope` — `auto` | `file` | `project` | `workspace` | `snippet` (default: `auto`)
-- `path` — file path when `scope=file`
+- `scope` — `auto` | `file` | `project` | `workspace` | `snippet` | `script` (default: `auto`)
+- `path` — source path; `.fsx` selects an independent script context even with `scope=file`
 - `snippet` — inline source when `scope=snippet`
 - `snippetPosition` — `start` | `end` (default: `end`); compile-order placement for a snippet
 - `speed` — `trusted` (default; fresh check) | `fast` (cached FSAC snapshot)
 - `severity` — filter results by severity level
+- `compact` — group repeated diagnostics with occurrence counts and additional locations (default: `false`)
+- `maxDiagnostics` — cap diagnostic rows after grouping (default: `50`, range: `1..1000`)
 
 **Use when:** "Did my edit compile?", "Are there errors in this file?", "Is the workspace clean?"
 
@@ -194,6 +200,20 @@ project-bound FSAC coverage before it can return `clean`.
 the current FCS/check profile. It does not prove every build configuration. Release-only
 diagnostics such as FS3511 can appear only under optimized compilation; before merge or release,
 run `dotnet build -c Release --warnaserror`.
+
+**Script scope:** checks an on-disk `.fsx` with SDK references, NuGet `#r`, and relative `#load`,
+without evaluating top-level code. It ignores the active project and requires `speed=trusted`.
+Package reference resolution can run restore. `sourceFiles` reports the closure and `evaluated`
+is false; missing SDK pins and timeouts return `unknown`, never false-clean.
+
+**Compact output:** preserves full diagnostic counts/verdicts while grouping rows by code,
+severity, message, and optional `resolvedType`. Each row retains a full representative plus
+`count`, up to 20 additional `locations`, `locationsTruncated`, and `omittedLocationCount`.
+`diagnosticsTruncated` reports omitted rows separately. Use `compact=false` and a larger
+`maxDiagnostics`, or narrow the scope, to recover individual diagnostic ranges.
+A separate 60,000-code-unit production-JSON limit may further reduce locations or rows;
+`responseTruncatedByBudget` and `diagnosticsTruncatedByBudget` disclose this. If coverage metadata
+alone cannot fit, a typed `unknown` response recommends narrowing the scope.
 
 **Snippet scope:** diagnostics describe the snippet's *content* only. Bare expression code
 without a `module` header is valid — the missing-module FS0222 and source-file-bookkeeping
@@ -242,6 +262,12 @@ unrestored, or errored entry carries no counts at all.
 **Key args:**
 - `projectPath` (required) — `.fsproj`, `.sln`, `.slnx`, or directory path; a directory recursively selects one candidate and reports ambiguity for multiple candidates
 - `restartLsp` — request an FSAC restart (default `true`)
+
+Re-selecting the same effective project/solution and workspace root with explicit
+`restartLsp=false` retains the FCS analysis cache when the selected project list
+also matches. Changes to the selected context or member list and accepted restarts
+still invalidate analysis. Retained entries continue to revalidate source, project,
+and dependency content; this is not a stale-cache mode or a faster initial sweep.
 
 **Response includes:** `loadedProjects`, `readiness` (`lsp` / `projectOptions` / `symbolIndex` flags plus `symbolIndexState` / `symbolIndexHint`), `lspLifecycleState`, `sessionGeneration`, `lspRestartRequested`, legacy `lspRestarted`, `lspReplacedExistingProcess`, and `fslangmcpVersion`. `lspRestarted` keeps mirroring the request for compatibility; `lspReplacedExistingProcess=true` means a pre-existing FSAC process was actually replaced, so first launch reports `false` there. Switching to a different context with `restartLsp=false` while FSAC is live returns `status="restart_required"` and leaves the active context unchanged.
 
@@ -344,7 +370,10 @@ The response includes `evaluation.status`, `evaluation.source`, `evaluation.impo
 - `path` (required) — absolute path to `.fs` file
 - `line` (required) — 0-based line number
 - `word` (required) — the word/identifier to look up
-- `occurrence` — which occurrence on the line (1-based, default 1)
+- `occurrence` — 0-based candidate index (0 selects the first match, 1 the second). Omitted or negative requires a unique candidate; multiple matches return `ambiguous_word`.
+
+**Response coordinates:** `line` and `candidate`/`candidates` line/columns are 0-based.
+`definitionRange` uses 1-based lines and 0-based columns. End columns are exclusive.
 
 **Use when:** Inspecting what a specific identifier means without knowing its exact column.
 
@@ -505,6 +534,8 @@ dependencies before it can resolve those test references.
 - `includePublic` — extend scan to public symbols
 
 **Use when:** Identifying dead code before a cleanup pass. Always verify candidates with `find` before removing.
+
+**Coverage:** `succeeded` and `complete: true` mean all discovered F# projects were scanned. `partial` means some were scanned; candidates are provisional because unscanned projects may contain uses. `unknown` means none were scanned. Check `projectsRequested`, `projectsScanned`, and `projectFailures` (project path, error kind, and message). An empty candidate list is not a clean result unless coverage is complete.
 
 ---
 
