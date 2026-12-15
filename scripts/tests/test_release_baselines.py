@@ -1,8 +1,10 @@
 """Test the release evidence gate without measuring time or launching .NET."""
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 
 class BaselineTest(unittest.TestCase):
@@ -47,17 +49,41 @@ class TimingGateTest(BaselineTest):
         self.assertEqual([], result["overLimitSamples"])
         self.assertIsNone(result["medianSeconds"])
 
-    def test_malformed_mcp_envelope_keeps_prior_samples_and_flags_missing_timing(self):
+    def test_received_malformed_envelope_preserves_elapsed_and_overrun(self):
         class EmptyContentClient:
-            def call_tool(self, tool, arguments):
-                # StdioClient indexes the first text entry in the result.
-                return {"content": []}["content"][0]
+            def request(self, method, arguments):
+                return {"result": {"content": []}}
 
-        missing = self.baselines.observe(EmptyContentClient(), "find", {}, lambda reply: reply, timed=True)
+        with patch.object(self.baselines.time, "perf_counter", side_effect=[13.0, 19.0]):
+            malformed = self.baselines.observe(EmptyContentClient(), "find", {}, lambda reply: reply, timed=True)
         good = {"status": "passed", "elapsedSeconds": 1}
-        result = self.baselines.summarize([good, good, missing, good, good], 5)
-        self.assertEqual([1, 1, None, 1, 1], [row["elapsedSeconds"] for row in result["samples"]])
-        self.assertEqual("unavailable", result["status"])
+        result = self.baselines.summarize([good, good, malformed, good, good], 5)
+        self.assertEqual([1, 1, 6, 1, 1], [row["elapsedSeconds"] for row in result["samples"]])
+        self.assertEqual("failed", malformed["status"])
+        self.assertEqual("failed", result["status"])
+        self.assertEqual([3], result["overLimitSamples"])
+        self.assertEqual(6, result["maximumSeconds"])
+
+    def test_transport_failure_keeps_elapsed_lower_bound_but_not_complete_statistics(self):
+        class DisconnectedClient:
+            def request(self, method, arguments):
+                raise BrokenPipeError("server disconnected")
+
+        good = {"status": "passed", "elapsedSeconds": 1}
+        for elapsed, expected_status, expected_overruns in [
+            (1, "unavailable", []), (6, "failed", [3]),
+        ]:
+            with self.subTest(elapsed=elapsed):
+                with patch.object(self.baselines.time, "perf_counter", side_effect=[13.0, 13.0 + elapsed]):
+                    missing = self.baselines.observe(DisconnectedClient(), "find", {}, lambda reply: reply, timed=True)
+                result = self.baselines.summarize([good, good, missing, good, good], 5)
+                self.assertEqual("unavailable", missing["status"])
+                self.assertEqual(elapsed, missing["elapsedSeconds"])
+                self.assertEqual(expected_status, result["status"])
+                self.assertEqual(expected_overruns, result["overLimitSamples"])
+                self.assertFalse(result["completeTimings"])
+                self.assertIsNone(result["medianSeconds"])
+                self.assertIsNone(result["maximumSeconds"])
 
 
 class FixtureEvidenceTest(BaselineTest):
@@ -135,8 +161,8 @@ class FixtureEvidenceTest(BaselineTest):
         payload["sites"][0] = ["not", "a", "site"]
 
         class MalformedSiteClient:
-            def call_tool(self, tool, arguments):
-                return payload, False
+            def request(self, method, arguments):
+                return {"result": {"content": [{"text": json.dumps(payload)}]}}
 
         result = self.baselines.observe(
             MalformedSiteClient(), "find", {},

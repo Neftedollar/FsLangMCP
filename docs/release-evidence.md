@@ -16,6 +16,10 @@ one run: keep the full output, including every attempted sample. The harness
 does not retry or drop unsuccessful samples, adjust runtime settings, or run as
 a timing test in CI. Unit tests exercise the gate independently of real timings:
 `python3 -m unittest scripts.tests.test_release_baselines`.
+An invalid received response retains its round-trip timing. A transport failure
+without a received response retains the elapsed lower bound
+(`timingComplete=false`); it can prove an overrun but cannot contribute a
+complete median or maximum.
 Leave the testing-only `FSLANGMCP_SERVER_DLL` variable unset; the harness takes
 its server path from `--server`.
 

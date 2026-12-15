@@ -197,7 +197,9 @@ def combined_status(statuses) -> str:
 def summarize(samples: list[dict], limit: float) -> dict:
     times = [sample.get("elapsedSeconds") for sample in samples]
     valid = [type(t) in (float, int) and math.isfinite(t) and t >= 0 for t in times]
-    complete = len(times) == SAMPLES and all(valid)
+    complete = len(times) == SAMPLES and all(valid) and all(
+        sample.get("timingComplete", True) for sample in samples
+    )
     overruns = [i for i, (t, ok) in enumerate(zip(times, valid), 1) if ok and t > limit]
     return {
         "status": combined_status([
@@ -236,18 +238,29 @@ def connection(server: Path, directory: Path):
 
 def observe(client, tool, arguments, validate, *, timed: bool = False) -> dict:
     start = time.perf_counter()
+
+    def timing(complete: bool) -> dict:
+        return {"elapsedSeconds": time.perf_counter() - start, "timingComplete": complete} if timed else {}
+
+    # Keep receipt separate from decoding tool content: a corrupt response has
+    # a measured round trip, while a disconnect or timeout only has a lower bound.
     try:
-        payload, error = client.call_tool(tool, arguments)
+        response = client.request("tools/call", {"name": tool, "arguments": arguments})
     except WIRE_ERRORS as exc:
-        return {**unavailable(exc), **({"elapsedSeconds": None} if timed else {})}
-    elapsed = time.perf_counter() - start
+        return {**unavailable(exc), **timing(False)}
     try:
-        result = evidence(["MCP tool error"], response=payload) if error else validate(payload)
+        result = response["result"]
+        if result.get("isError"):
+            return {**evidence(["MCP tool error"], response=response), **timing(True)}
+        payload = json.loads(result["content"][0]["text"])
+    except WIRE_ERRORS as exc:
+        return {**evidence([f"invalid MCP response: {exc}"], response=response), **timing(True)}
+    measurement = timing(True)
+    try:
+        result = validate(payload)
     except WIRE_ERRORS as exc:
         result = evidence([f"invalid evidence: {exc}"], response=payload)
-    if timed:
-        result["elapsedSeconds"] = elapsed
-    return result
+    return {**result, **measurement}
 
 
 def command(args: list[str], cwd: Path) -> str:
