@@ -48,7 +48,7 @@ Sources live at the repo root (single-project layout). Listed in `<Compile Inclu
 
 | File | Purpose |
 |------|---------|
-| `BoundedCache.fs` | Generic thread-safe FIFO-eviction cache used by the semantic caches. |
+| `BoundedCache.fs` | Thread-safe cache with FIFO eviction by default and optional read-sensitive group limits for symbol uses. |
 | `ProcessRunner.fs` | Bounded external-process execution, output capture, cancellation, and process-tree cleanup. |
 | `Types.fs` | MCP argument records, error types, render-budget settings, and JSON helpers. |
 | `FindInput.fs` | Validates and normalizes site-search and count-only inventory requests. |
@@ -132,9 +132,22 @@ trusted workspace, CLI and plugin set, or configure the server with
 { "configProperties": { "System.GC.Server": false, "System.GC.Concurrent": true } }
 ```
 
-Workstation GC + Concurrent GC, added in v0.5.1. The motivation: a stdio MCP server is bursty — load project, idle, next request, idle. Server GC commits memory aggressively and only returns it under OS-level pressure, which on dev laptops shows up as alarming RSS growth (gigabytes apparent) without ever triggering a release. Workstation GC returns committed memory promptly while idle.
+Workstation GC + Concurrent GC has been the default since v0.5.1. A stdio server alternates between project analysis and idle time. Server GC can retain more memory between bursts. Neither mode guarantees a drop in resident memory after a request.
 
 Operators with throughput-sensitive workloads can opt back into Server GC via `DOTNET_gcServer=1`. The env var wins over `runtimeconfig`, so the override is non-destructive.
+
+### Symbol-use cache
+
+A completed `find` sweep can keep compiler objects alive. The cache holds at most
+50 entries overall and two per normalized project path, including different
+configurations of that path. Inserting a third snapshot evicts the least recently
+read or inserted one for that path first. Otherwise the global limit applies.
+This leaves room for a recent undo without keeping every edit. Reverting to an
+evicted version costs a new sweep. Reuse still requires the full analysis
+snapshot digest, not just a matching path, timestamp or project ID.
+
+These are entry counts, not byte limits. In-flight requests, other caches and
+FCS may still hold references. Other caches retain their FIFO policy.
 
 ### Tool-description schema
 

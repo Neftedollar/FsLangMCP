@@ -1760,6 +1760,48 @@ type FindTests(fx: FindFixture, output: ITestOutputHelper) =
 
     // ── #131: the find sweep memoizes GetAllUsesOfAllSymbols per project ──────────
     [<Fact>]
+    member _.``find retains recent undo but not every obsolete sweep across same-stat edits``() : Task =
+        task {
+            Assert.True((fx.BuildExitCode = 0), $"Fixture build failed: {fx.BuildLog}")
+            let bridge = FcsBridge()
+            let file = fx.DomainFs
+            let original = File.ReadAllBytes file
+            let stamp = File.GetLastWriteTimeUtc file
+            let request = findArgs fx.Slnx "TraderRole"
+            // These three source versions have equal length and mtime, with the
+            // one new use at a different column. All three projects depend on it.
+            let a = "    let useRole (_: TraderRole) =   42"
+            let b = "    let useRole (_:  TraderRole) =  42"
+            let c = "    let useRole (_:   TraderRole) = 42"
+            let edits =
+                [ a, 20, 0; b, 21, 0; a, 20, 3; c, 22, 0
+                  a, 20, 3; b, 21, 0; b, 21, 3 ]
+
+            try
+                for line, column, hits in edits do
+                    File.WriteAllText(file, domainFs + $"module Extra =\n{line}\n")
+                    File.SetLastWriteTimeUtc(file, stamp)
+                    let! reply = bridge.Find(request)
+                    Assert.Equal("succeeded", gs reply "status")
+                    Assert.Equal(3, gi reply "projectsSwept")
+                    let extra =
+                        (reply["sites"] :?> JsonArray)
+                        |> Seq.filter (fun s -> Path.GetFileName(gs s "file") = "Domain.fs" && (gs s "lineText").Contains("let useRole"))
+                        |> Seq.exactlyOne
+                    Assert.Equal(column, gi extra["range"] "startColumn")
+                    Assert.Equal(column + 10, gi extra["range"] "endColumn")
+                    let uses = reply["cacheState"]["projectUses"]
+                    Assert.Equal(hits, gi uses "hits")
+                    Assert.Equal(3 - hits, gi uses "misses")
+                    Assert.Equal(0, gi uses "incomplete")
+
+                Assert.Equal(6, bridge.ProjectUsesCacheCount)
+            finally
+                File.WriteAllBytes(file, original)
+                File.SetLastWriteTimeUtc(file, stamp)
+        }
+
+    [<Fact>]
     member _.``find caches the per-project sweep: a second find on unchanged projects reuses it (#131)``() : Task =
         task {
             Assert.True((fx.BuildExitCode = 0), $"Fixture build failed (exit {fx.BuildExitCode}):\n{fx.BuildLog}")

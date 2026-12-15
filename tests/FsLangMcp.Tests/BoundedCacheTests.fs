@@ -6,6 +6,33 @@ open Xunit
 open System.Threading.Tasks
 
 [<Fact>]
+let ``Replacing old project sweeps does not evict an unrelated warm project at capacity`` () =
+    let cache = BoundedCache<string * int, int>(3, groupLimit = (2, fst))
+    cache.Set(("other", 0), 7)
+    cache.Set(("edited", 1), 1)
+    cache.Set(("edited", 2), 2)
+    cache.Set(("edited", 1), 11)
+    cache.Set(("edited", 3), 3)
+    Assert.Equal(Some 7, cache.TryGet(("other", 0)))
+    Assert.Equal(None, cache.TryGet(("edited", 1)))
+    Assert.Equal(Some 2, cache.TryGet(("edited", 2)))
+    Assert.Equal(Some 3, cache.TryGet(("edited", 3)))
+    cache.Set(("new", 0), 9)
+    Assert.Equal(3, cache.Count)
+    Assert.Equal(None, cache.TryGet(("other", 0)))
+
+[<Fact>]
+let ``Reading a grouped entry keeps it available for an immediate undo`` () =
+    let cache = BoundedCache<string * int, int>(3, groupLimit = (2, fst))
+    cache.Set(("a", 1), 10)
+    cache.Set(("a", 2), 20)
+    Assert.Equal(Some 10, cache.TryGet(("a", 1)))
+    cache.Set(("a", 3), 30)
+    Assert.Equal(Some 10, cache.TryGet(("a", 1)))
+    Assert.Equal(None, cache.TryGet(("a", 2)))
+    Assert.Equal(Some 30, cache.TryGet(("a", 3)))
+
+[<Fact>]
 let ``TryGet on empty cache returns None`` () =
     let cache = BoundedCache<string, int>(3)
     Assert.Equal(None, cache.TryGet("x"))

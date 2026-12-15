@@ -2407,6 +2407,8 @@ module internal AnalysisSnapshotKey =
         (aggregate.GetHashAndReset() |> Convert.ToHexString),
         (dependencyAggregate.GetHashAndReset() |> Convert.ToHexString), inputFootprint
 
+    let projectPath (options: FSharpProjectOptions) = normalizeFrom "" options.ProjectFileName
+
     let createWithFootprint options = collect options None
 
     let createWithDependencyKey options =
@@ -3643,10 +3645,13 @@ type internal FcsBridge
     // Every MISS invalidates FCS's project configuration before the original
     // ParseAndCheckProject + GetAllUsesOfAllSymbols path, so FCS cannot serve a stale
     // same-mtime incremental result underneath a correctly missed application cache.
-    // Cleared by ClearAnalysisCaches() (so set_project invalidates it). Sized to the same
-    // solution scale as optionsCache so a whole solution stays warm between sweeps.
+    // A sweep retains the compiler's symbol graph. Bound history per project
+    // path so a stream of edits cannot fill all 50 slots. Keep room for undo;
+    // the full snapshot digest (including options and ProjectId) still gates reuse.
+    let sweepCacheKey options key = AnalysisSnapshotKey.projectPath options, key
+
     let projectUsesCache =
-        BoundedCache<string, FSharpSymbolUse array * FSharpDiagnostic array>(50)
+        BoundedCache<string * string, FSharpSymbolUse array * FSharpDiagnostic array>(50, groupLimit = (2, fst))
 
     // A timed-out GetAllUsesOfAllSymbols call cannot be preempted by FCS once its
     // synchronous walk starts. Keep one shared computation per cache key so retries
@@ -7702,7 +7707,8 @@ type internal FcsBridge
         (usesKey: string, options: FSharpProjectOptions, ?observeCache: bool -> unit, ?canPublish: FSharpDiagnostic array -> bool)
         : Task<FSharpSymbolUse array * FSharpDiagnostic array> =
         task {
-            match projectUsesCache.TryGet(usesKey) with
+            let cacheKey = sweepCacheKey options usesKey
+            match projectUsesCache.TryGet(cacheKey) with
             | Some cached ->
                 observeCache |> Option.iter (fun observe -> observe true)
                 return cached
@@ -7767,7 +7773,7 @@ type internal FcsBridge
                                                                 if Volatile.Read(&projectUsesCacheGeneration) = generation then
                                                                     if stable then
                                                                         if canPublish |> Option.forall (fun allow -> allow (snd value)) then
-                                                                            projectUsesCache.Set(usesKey, value)
+                                                                            projectUsesCache.Set(cacheKey, value)
                                                                     else
                                                                         let identity = analysisProjectIdentity options
                                                                         lastAnalysisSnapshotByProject.Remove(identity) |> ignore
@@ -7826,7 +7832,7 @@ type internal FcsBridge
                                     this.ProjectSweepUsesActual(
                                         key, options, canPublish = fun diagnostics -> live () && noErrors diagnostics)
                                 let! _, diagnostics = actual.WaitAsync(token)
-                                if live () && noErrors diagnostics && projectUsesCache.TryGet(key).IsSome then
+                                if live () && noErrors diagnostics && projectUsesCache.TryGet(sweepCacheKey options key).IsSome then
                                     warmed <- warmed + 1
                     with
                     | :? OperationCanceledException when token.IsCancellationRequested -> ()

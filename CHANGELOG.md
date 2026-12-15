@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Limit the `find` symbol-use cache to two snapshots per project path within its
+  existing 50-entry budget. This reduces retained history during repeated edits;
+  returning to an evicted version triggers a fresh analysis.
 - All 193 direct MCP input properties carry help in `tools/list`; the 35 tool names
   and released 0.21.0 input shapes are unchanged. `find.kind=symbol` includes
   definitions and references. The `fcs_make_internal_visible` preview selects by line
