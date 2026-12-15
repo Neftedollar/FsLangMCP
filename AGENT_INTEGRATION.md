@@ -35,7 +35,8 @@ Drop this into your project's `CLAUDE.md` (Claude Code), your `.cursorrules` (Cu
     `textDocument_definition` were removed in v0.11.0; use `find` instead.
     `kind=symbol` includes references; use `definition` to exclude them.
     For exhaustive counts, require `coverage.complete=true` and complete delivery
-    (`resolution.complete=true` on a single response, or the full cursor sequence).
+    (`resolution.complete=true` on one response, or the full cursor sequence
+    from page zero reconciled with `totalEstimate.sites`).
     No cursor is not proof of completeness. Restart without a stale/mismatched
     cursor or after incomplete first-page discovery; retry the same cursor only
     when `retrySameCursor=true`.
@@ -127,12 +128,20 @@ A minimal F# subagent brief skeleton. Embed your task-specific content where ind
   as needed. The removed `workspace_diagnostics`, `workspace_symbol`, and
   `textDocument_references` aliases are not available; use `find` / `check`.
 - `rg` is OK for non-F# files (.fsproj, .md, .json, .yml).
-- Before treating a `find` result as an exhaustive refactor plan, inspect both
-  `coverage.complete` (all requested projects analyzed) and `resolution.complete`
-  (a single response contains the whole site set). If paginated, follow every
-  `nextCursor`; a final page omits earlier pages. A cursorless partial result
-  needs a fresh first page after addressing coverage. A stale/mismatched cursor
-  also needs a restart; retry the same cursor only on `retrySameCursor=true`.
+- For exhaustive `find` results, require `coverage.complete=true` (all requested
+  projects analyzed). An unpaged response is complete when
+  `resolution.complete=true`. For ordinary pagination, accumulate from page
+  zero, follow each non-null `nextCursor`, and reconcile the collected rows
+  with `totalEstimate.sites`. A final nonzero page has
+  `resolution.complete=false` because it omits the earlier rows.
+- On `cursor_stale` or `cursor_query_mismatch`, discard the old traversal
+  and restart without a cursor. On `cursor_validation_incomplete`, retry
+  the same cursor with a larger `timeoutMs` only when `retrySameCursor=true`.
+- A partial first result can contain useful sites without proving absence
+  or an exhaustive count. If `truncated=true` but `nextCursor=null`, there
+  is no next page to request. Follow the response's recovery hint: for a
+  deadline-partial result, restart from page zero with more time or a
+  narrower scope.
 - Treat `check(clean)` as evidence for the current FCS/check profile, not every
   build configuration. Before merge or release, run
   `dotnet build -c Release --warnaserror` to catch Release-only diagnostics such
