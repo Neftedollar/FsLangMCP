@@ -8,6 +8,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `fcs_rename_preview` still returns `status: "infrastructure_error"` when it
+  cannot read an absent source file or parent directory, but now reports
+  `errorKind: "file_not_found"` and `retryable: false` instead of the retryable
+  `disconnected` in 0.21.0. Correct the path or send the unsaved buffer in
+  `text`; do not restart FSAC for this error.
+- Limit the `find` symbol-use cache to two snapshots per project path within its
+  existing 50-entry budget. This reduces retained history during repeated edits;
+  returning to an evicted version triggers a fresh analysis.
+- All 193 direct MCP input properties carry help in `tools/list`; the 35 tool names
+  and released 0.21.0 input shapes are unchanged. `find.kind=symbol` includes
+  definitions and references. The `fcs_make_internal_visible` preview selects by line
+  and ignores its required compatibility column; the schema also identifies ignored
+  arguments on `fcs_suggest_open` and `fcs_tests_for_symbol`.
+
+### Fixed
+
+- `fcs_rename_preview` recognizes escaped Windows drive URIs from FSAC, uses
+  the current buffer for the originating file, and returns a local path.
+  It no longer treats distinct Unix paths differing only in case as the same file.
+- Both rename tools wait for FSAC to analyze the exact version of the originating
+  document before requesting edits. Rapid buffer changes could otherwise return
+  ranges for a previous identifier. A server that does not acknowledge the version
+  can now time out instead of returning an unverified edit or an empty result.
+- A trusted file `check` no longer certifies a script fallback when an automatically
+  discovered project fails to load. It returns `unknown` as for an explicit project.
+  A recognized NuGet asset-reader failure now suggests restoring with the same SDK.
+- Inferred options for standalone F# files use .NET SDK references, avoiding
+  spurious startup errors about `WebClient` and unresolved F# types on cold checks.
+- Workspace scan exclusions no longer drop project files merely because a checkout
+  has a cache-named ancestor (such as `.codex`). In-workspace build/cache filters and
+  conservative filtering of external links still apply.
+- `fcs_nuget_members` resolves supported overload accessibility and abstractness by
+  metadata identity, not just name, and no longer collapses distinct generic overloads
+  merely because their display signatures collide.
+- File outline, symbol lookup, and FCS signature help reuse the selected project's
+  evaluated options when it owns the file, including linked and project-listed unsaved
+  sources. `fcs_symbol_at_word` no longer invents local paths for foreign declarations;
+  `fcs_signature_help` resolves ordinary call-site overloads again.
+- Selected `.sln` and `.slnx` workspaces load the existing F# members in FSAC. The
+  Quickstart demonstrates read-only cross-project rename in Domain and App.
+  With live FSAC, reselecting an edited solution whose loadable project inventory changed
+  requires `restartLsp=true`; a rejected no-restart selection leaves the active context intact.
+- Analyzer diagnostics recognize the configured CLI, distinguish successful empty
+  reports from unavailable or failed runs, and preserve partial solution evidence.
+
+### Tests and documentation
+
+- Added repeatable release performance controls and an original-client binding replay
+  procedure, plus regressions for response-budget expiry, linked sources, and schema help.
+
 ## [0.21.0] - 2026-11-25
 
 This pre-1.0 minor release changes some MCP responses. Clients that match

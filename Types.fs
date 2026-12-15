@@ -69,7 +69,8 @@ type SetProjectArgs =
       projectPath: string
       /// Override the workspace root; when omitted, inferred from projectPath.
       workspacePath: string option
-      /// When true, restarts the FSAC process before loading. Default true.
+      /// Default true: (re)start FSAC before loading. False selects for FCS without starting FSAC.
+      /// An existing live FSAC requires restartLsp=true if the target, root or loaded project inventory changed.
       restartLsp: bool option }
 
 type FSharpCompileArgs =
@@ -224,11 +225,12 @@ type FindArgs =
       path: string option
       /// 0-based line (LSP convention) for kind=position.
       line: int option
-      /// Identifier near the position to resolve (kind=position); pairs with line.
+      /// Optional identifier filter for kind=position, even when character is supplied.
       word: string option
-      /// 0-based occurrence index of `word` on the line. Default -1 (first match).
+      /// 0-based candidate index for kind=position. Omit or pass -1 for the first match.
+      /// Values below -1 are rejected; an oversized index selects the last match.
       occurrence: int option
-      /// 0-based column (LSP convention) for kind=position.
+      /// 0-based column (LSP convention) for kind=position. Overrides occurrence and falls back to the first match.
       character: int option
       /// Source-context lines requested per site. Default 0 — compact, one bounded
       /// lineText snippet only. Positive values emit before/after, capped at 8 lines
@@ -268,6 +270,7 @@ type FindArgs =
 /// and internal consumers; inventory is an explicit alternative, not N calls.
 type FindToolArgs =
     { /// Supply query for legacy site search, or queries for count-only inventory, never both.
+      /// kind=position requires query even though the search name is resolved from the position.
       /// kind=field takes the declaring type; exact Type.Field shorthand is supported when
       /// field is omitted. Whole declaring-type matches take precedence over shorthand.
       /// Bare field names are not resolved; qualify same-named declaring types to disambiguate.
@@ -276,23 +279,30 @@ type FindToolArgs =
       queries: string list option
       /// Inventory without snippets. Also supported with a single query. No inventory cursors.
       countsOnly: bool option
-      /// auto (default), symbol, members, field, definition, position. Inventory: symbol/definition only.
+      /// auto (default), symbol (definitions and references), members, field, definition, position.
+      /// Inventory: symbol/definition only.
       kind: string option
       /// auto/file/project/workspace. Narrow to one .fsproj with scope=project + projectPath.
       scope: string option
       /// Exact name match by default; false means case-insensitive substring, not a wildcard.
       exact: bool option
+      /// Restrict kind=members to this member name. Inventory does not support member selectors.
       ``member``: string option
       /// kind=field selector within the query's declaring type; suppresses Type.Field shorthand.
       /// Omit to find all fields on that type. Inventory does not support field selectors.
       field: string option
-      /// File context for position resolution or scope=file; inventory can filter this file.
+      /// File context, required for kind=position and scope=file; inventory can filter this file.
       path: string option
-      /// 0-based line for kind=position; not supported by inventory.
+      /// 0-based line, required for kind=position; not supported by inventory.
       line: int option
+      /// Optional identifier filter for kind=position, even when character is supplied.
       word: string option
+      /// 0-based candidate index for kind=position. Omit or pass -1 for the first match.
+      /// Values below -1 are rejected. Without character, an oversized index selects the last match.
+      /// A supplied character overrides candidate selection by occurrence. Not supported by inventory.
       occurrence: int option
-      /// 0-based column for kind=position; not supported by inventory.
+      /// Optional 0-based column for kind=position, tested against the candidates after word filtering.
+      /// If no candidate matches the column, falls back to the first match. Not supported by inventory.
       character: int option
       /// Site snippets: default 0, max 8 lines per side; inventory only supports 0.
       contextLines: int option
@@ -320,7 +330,7 @@ type FcsTestsForSymbolArgs =
       exact: bool option
       /// File context: derives the sweep target (nearest .fsproj) when projectPath is absent.
       path: string option
-      /// Unsaved buffer content for `path`; when omitted, the file is read from disk.
+      /// Ignored for compatibility; the test sweep uses project sources on disk.
       text: string option
       /// .fsproj / .sln / .slnx / directory to sweep. Falls back to active set_project.
       projectPath: string option
@@ -377,7 +387,7 @@ type FcsSymbolAtWordArgs =
       path: string
       /// 0-based line number where the word appears (LSP convention).
       line: int
-      /// Identifier to locate on the line; when omitted, falls back to column-based scan.
+      /// Identifier to locate on the line. Omit to consider all identifier candidates.
       word: string option
       /// 0-based candidate index. Omitted/negative requires exactly one candidate; otherwise ambiguous_word.
       occurrence: int option
@@ -391,10 +401,15 @@ type FcsSymbolAtWordArgs =
       includeDocumentation: bool option }
 
 type FcsProjectOutlineArgs =
-    { projectPath: string option
+    { /// .fsproj to outline. Falls back to active set_project when omitted.
+      projectPath: string option
+      /// Workspace root for source filtering. Defaults to the project directory.
       workspacePath: string option
+      /// When true, include private members. Default true.
       includePrivate: bool option
+      /// Include test files. Defaults to true for a test project and false otherwise.
       includeTests: bool option
+      /// Include generated source files. Default false.
       includeGeneratedFiles: bool option
       /// Maximum number of files to include in one page. Default: 50.
       maxFiles: int option
@@ -481,11 +496,13 @@ type FcsSignatureStatusArgs =
 type FcsSuggestOpenArgs =
     { /// Bare unresolved symbol name from an FS0039-style diagnostic (e.g. "File", "List", "Encoding").
       symbolName: string
-      /// .fsproj for project context. Falls back to active set_project when omitted.
+      /// .fsproj to search; required unless set_project has already selected a project.
       projectPath: string option
-      /// File context used to derive project options when projectPath is absent.
+      /// Ignored for compatibility; a source file does not select the project.
       path: string option
+      /// Ignored for compatibility; this tool does not use unsaved buffer content.
       text: string option
+      /// Ignored for compatibility; compiler options come from the selected project.
       projectOptions: string list option
       /// When true (default), also search referenced assemblies (BCL + NuGet). Set false to search project-local only.
       includeReferences: bool option
@@ -616,8 +633,9 @@ type FcsDeadCodeArgs =
 type FcsAnalyzerDiagnosticsArgs =
     { /// .fsproj / .sln / .slnx to inspect. Falls back to the active set_project when omitted.
       projectPath: string option
-      /// Filter diagnostics by normalized severity: "error" | "warning" | "info" | "hint".
-      /// When omitted, every severity passes through.
+      /// Optional case-insensitive filter: "error" | "warning" | "info" | "hint".
+      /// warn is an alias for warning; information is an alias for info.
+      /// SARIF note and none normalize to info, not hint. Omit or pass blank for all severities.
       severity: string option
       /// Maximum diagnostics returned in one page. Default 200, hard ceiling 1000.
       /// counts.byAnalyzer / counts.bySeverity still report true totals across the full
@@ -630,11 +648,13 @@ type FcsNugetTypesArgs =
       /// "Microsoft.Orleans.Core.Abstractions" and "Orleans.Core.Abstractions" both resolve.
       /// Example: "Spectre.Console", "Newtonsoft.Json", "System.Text.Json".
       packageId: string
+      /// .fsproj whose restored references to search. Falls back to active set_project when omitted.
       projectPath: string option
       /// When true, include `private` / `internal` types. Default false.
       includeNonPublic: bool option
       /// Maximum entries per page. Default 500, hard ceiling 2000.
       maxResults: int option
+      /// Opaque cursor from the previous page's nextCursor. Omit for the first page.
       cursor: string option }
 
 type FcsNugetMembersArgs =
@@ -645,11 +665,13 @@ type FcsNugetMembersArgs =
       /// Type to look up within the matched assembly. Matched case-insensitively against
       /// DisplayName and FullName. Example: "String", "FSharpList", "JsonSerializer".
       typeName: string
+      /// .fsproj whose restored references to search. Falls back to active set_project when omitted.
       projectPath: string option
       /// When true, include private/internal members. Default false.
       includeNonPublic: bool option
       /// Maximum entries per page. Default 500, hard ceiling 2000.
       maxResults: int option
+      /// Opaque cursor from the previous page's nextCursor. Omit for the first page.
       cursor: string option }
 
 type FcsValidateSnippetArgs =
@@ -676,7 +698,11 @@ type FcsSignatureHelpArgs =
       /// Raw FCS OtherOptions list; overrides projectPath-derived options when provided.
       projectOptions: string list option }
 
-type FormattingArgs = { path: string; text: string option }
+type FormattingArgs =
+    { /// Path to the F# source file to format in the active workspace.
+      path: string
+      /// Unsaved buffer content; when omitted, the file is read from disk.
+      text: string option }
 
 type CodeActionArgs =
     { /// Absolute path to the F# source file at which to request code actions.
@@ -725,7 +751,9 @@ type RenamePreviewArgs =
       text: string option }
 
 [<CLIMutable>]
-type FcsGetProjectOptionsArgs = { projectPath: string option }
+type FcsGetProjectOptionsArgs =
+    { /// .fsproj whose compiler options to return. Falls back to active set_project when omitted.
+      projectPath: string option }
 
 type FcsCheckerConfig =
     { KeepAssemblyContents: bool
@@ -737,11 +765,13 @@ type FcsMakeInternalVisibleArgs =
     { /// File containing the declaration. Must exist on disk; pass `text` for
       /// unsaved buffers.
       path: string
-      /// 0-based line (LSP convention).
+      /// 0-based line containing the declaration. The tool scans this line for the private modifier.
       line: int
-      /// 0-based column.
+      /// Required 0-based column for compatibility; ignored when locating the modifier.
       character: int
+      /// Unsaved buffer content; when omitted, the file is read from disk.
       text: string option
+      /// .fsproj for type context. Falls back to active set_project when omitted.
       projectPath: string option }
 
 [<CLIMutable>]

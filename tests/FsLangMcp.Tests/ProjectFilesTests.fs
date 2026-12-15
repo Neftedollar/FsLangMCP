@@ -22,6 +22,45 @@ let private projectFile relativePath =
 let private excludedReasons filtered =
     filtered.Excluded |> List.map snd
 
+[<Theory>]
+[<InlineData(".codex/worktrees/ticket/Project")>]
+[<InlineData(".claude/worktrees/ticket/Project")>]
+[<InlineData("obj/coverage/Tests/Project")>]
+let ``scan defaults classify directory segments inside the workspace only`` (checkout: string) =
+    let root = underRoot checkout
+
+    let atCheckout includePath =
+        { projectFile includePath with
+            Path = Path.Combine(root, includePath) }
+
+    let sourceFiles =
+        [ atCheckout "Library.fs"
+          atCheckout "src/Domain.fs"
+          atCheckout "..sources/Implementation.fs"
+          atCheckout ".codex-backup/Archive.fs" ]
+
+    let excludedFiles =
+        [ for parent in [ ""; "src" ] do
+              for folder, reason in
+                  [ ".git", GitDirectory
+                    ".Codex", ToolCacheDirectory
+                    ".claude", ToolCacheDirectory
+                    "OBJ", ObjOrBinDirectory
+                    "bin", ObjOrBinDirectory
+                    "Tests", TestSource
+                    "TestResults", TestResultArtifact
+                    "test-results", TestResultArtifact
+                    "coverage", TestResultArtifact ] do
+                  atCheckout (Path.Combine(parent, folder, "Artifact.fs")), reason ]
+
+    let files = sourceFiles @ List.map fst excludedFiles
+
+    for kind in [ Outline; ProjectInspection; Review ] do
+        let filtered = filterProjectFiles root (defaultFilterOptions kind) files
+
+        Assert.Equal<ProjectFile>(sourceFiles, filtered.Included)
+        Assert.Equal<ProjectFile * ExclusionReason>(excludedFiles, filtered.Excluded)
+
 [<Fact>]
 let ``filterProjectFiles excludes generated build linked and test artifacts by default`` () =
     let files =
@@ -176,6 +215,26 @@ let ``external linked files require both project-model policy and Link metadata 
         [ linkedCompile, ExternalLinkedFile; unrelatedExternal, OutsideWorkspace ],
         review.Excluded
     )
+
+[<Fact>]
+let ``explicit links outside the workspace still exclude ancestor cache directories`` () =
+    let siblingRoot = workspaceRoot + "Sibling"
+
+    let linkedFile relativePath =
+        { projectFile relativePath with
+            Path = Path.Combine(siblingRoot, relativePath)
+            Link = Some(Path.GetFileName relativePath) }
+
+    let plainLink = linkedFile "Shared/Allowed.fs"
+    let cacheLink = linkedFile ".codex/worktrees/ticket/CacheProbe.fs"
+    let options =
+        { defaultFilterOptions ProjectInspection with
+            IncludeExternalLinkedFiles = true }
+
+    let filtered = filterProjectFiles workspaceRoot options [ plainLink; cacheLink ]
+
+    Assert.Equal<ProjectFile>([ plainLink ], filtered.Included)
+    Assert.Equal<ProjectFile * ExclusionReason>([ (cacheLink, ToolCacheDirectory) ], filtered.Excluded)
 
 [<Fact>]
 let ``IncludeGenerated surfaces generated files even when they live under obj (#186)`` () =

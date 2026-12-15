@@ -192,6 +192,39 @@ let internal decodeResponse projectPath (text: string) =
 
     projects |> Array.toList
 
+// Never forward MSBuild's diagnostic transcript to a client. On failure the
+// private stdout channel may carry this fixed marker instead of project data.
+[<Literal>]
+let private assetsFailure = "resolve-package-assets-failed"
+
+type internal PackageAssetsException(projectPath: string) =
+    inherit InvalidOperationException(
+        $"Unable to load F# project options for {projectPath}: ResolvePackageAssets failed while reading NuGet assets. Check the SDK selected in the project directory and run dotnet restore with the same SDK as the MCP server."
+    )
+
+// ProjInfo reports this exception on its event stream, not by raising it.
+// A failure from a dependency must never replace a usable result.
+let internal loadWithAssetDiagnostics (notifications: IObservable<Types.WorkspaceProjectState>) load =
+    let mutable failedReadingAssets = false
+
+    use _subscription =
+        notifications.Subscribe(function
+            | Types.WorkspaceProjectState.Failed(_, Types.GetProjectOptionsErrors.GenericError(_, detail))
+                when not (isNull detail)
+                     && detail.Contains("Microsoft.NET.Build.Tasks.ResolvePackageAssets.", StringComparison.Ordinal)
+                     && detail.Contains("NuGet.ProjectModel.LockFile.", StringComparison.Ordinal) ->
+                failedReadingAssets <- true
+            | _ -> ())
+
+    let projects = load () |> Seq.toArray
+
+    if projects.Length > 0 then
+        Ok projects
+    elif failedReadingAssets then
+        Error assetsFailure
+    else
+        invalidOp "MSBuild did not return evaluated settings for the requested project."
+
 // Only the short-lived child executes this function. It never starts the MCP
 // host or FSAC. Redirect incidental build output away from the protocol stream.
 let internal runHelper projectPath =
@@ -206,15 +239,16 @@ let internal runHelper projectPath =
             SdkPreflight.ensure [ directory ]
             InstallationHealth.ensureCurrent ()
             let toolsPath = Init.init (DirectoryInfo(directory)) None
-            let projects = WorkspaceLoader.Create(toolsPath, []).LoadProjects([ fullPath ]) |> Seq.toArray
+            let loader = WorkspaceLoader.Create(toolsPath, [])
 
-            if projects.Length = 0 then
-                invalidOp "MSBuild did not return evaluated settings for the requested project."
+            let exitCode, response =
+                match loadWithAssetDiagnostics loader.Notifications (fun () -> loader.LoadProjects([ fullPath ])) with
+                | Ok projects -> 0, encodeResponse fullPath projects
+                | Error marker -> 1, marker
 
-            let response = encodeResponse fullPath projects
             protocolOutput.Write(response)
             protocolOutput.Flush()
-            0
+            exitCode
         with ex ->
             Console.Error.WriteLine($"Project evaluation failed: {ex.Message}")
             1
@@ -252,6 +286,9 @@ let internal loadProjectsWithRunner
 
             if output.StandardOutputTruncated then
                 invalidOp "The project-evaluation helper response exceeded its size limit."
+
+            if output.ExitCode = 1 && output.StandardOutput = assetsFailure then
+                raise (PackageAssetsException projectPath)
 
             if output.ExitCode <> 0 then
                 let diagnostic =

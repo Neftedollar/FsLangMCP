@@ -939,7 +939,17 @@ type FindCursorReviewTests(fixture: FindCursorFixture, output: ITestOutputHelper
                 fixture.RestoreSource()
         }
 
+// Many linked rows exercise the real response allowance. Do not let other FCS
+// collections compete with this fixture while the bounded pages are serialized.
+[<Collection("FsLangMcp find cursor boundary deadline isolation")>]
 type FindCursorLinkedReviewTests(fixture: LinkedSourceFixture) =
+    let requireLinkedPage stage offset page =
+        requireEnvelope
+            (tryValue<string> "status" page = Some "succeeded")
+            $"{stage} linked-source page at offset {offset} did not succeed."
+            page
+        requireCompleteLinkedSweep stage page
+
     interface IClassFixture<LinkedSourceFixture>
 
     [<Fact>]
@@ -951,14 +961,14 @@ type FindCursorLinkedReviewTests(fixture: LinkedSourceFixture) =
             let normal = FcsBridge()
             let small = FcsBridge(findResponseBudgetCharsOverride = 12_000)
             let! all = normal.Find({ request with maxResults = Some 1000 })
-            Assert.Equal("succeeded", text all "status")
+            requireLinkedPage "initial baseline" 0 all
             // Even maxResults=1000 is bounded by the unchanged 60k production
             // envelope. Exhaust the baseline too; it is not an unbounded response.
             let expectedNodes = ResizeArray<JsonNode>(all["sites"].AsArray())
             let mutable baselineCursor = if isNull all["nextCursor"] then None else Some(text all "nextCursor")
             while baselineCursor.IsSome do
                 let! page = normal.Find({ request with maxResults = Some 1000; cursor = baselineCursor })
-                Assert.Equal("succeeded", text page "status")
+                requireLinkedPage "baseline continuation" expectedNodes.Count page
                 Assert.Equal(expectedNodes.Count, page["pageOffset"].GetValue<int>())
                 Assert.NotEmpty(page["sites"].AsArray())
                 expectedNodes.AddRange(page["sites"].AsArray())
@@ -988,7 +998,7 @@ type FindCursorLinkedReviewTests(fixture: LinkedSourceFixture) =
                 let pageSize = [| 7; 3; 13 |][pageNumber % 3]
                 let bridge = if pageNumber % 2 = 0 then small else normal
                 let! page = bridge.Find({ request with maxResults = Some pageSize; cursor = cursor })
-                Assert.Equal("succeeded", text page "status")
+                requireLinkedPage $"alternating page {pageNumber}, size {pageSize}" collected.Count page
                 Assert.Equal(collected.Count, page["pageOffset"].GetValue<int>())
                 Assert.True((rows page).Length > 0)
                 budgetReduced <- budgetReduced || page["sitesTruncatedByBudget"].GetValue<bool>()
