@@ -79,9 +79,9 @@
       },
       "Microsoft.NET.StringTools": {
         "type": "Direct",
-        "requested": "[18.9.6, 18.9.6]",
-        "resolved": "18.9.6",
-        "contentHash": "CNZfh4P65tHm1Wh/uuIbYfvHlPnb0dJ9SCaIZbXRzOMn+8JEorSqSdXdGRsrDbKBDJfNG6nmgleYhnfL2pd1oQ=="
+        "requested": "[18.13.1, 18.13.1]",
+        "resolved": "18.13.1",
+        "contentHash": "QzkNG8LuG8p2XF3ZLPIkx70EsPs6GDch3d8MP6AH05nITTfYl7+q+8vUTYcne3reqocVrGfJbG66Zj4Sm/FxeA=="
       },
       "Microsoft.NET.Test.Sdk": {
         "type": "Direct",
@@ -701,7 +701,7 @@
           "FsMcp.Server": "[2.0.0, 2.0.0]",
           "FsMcp.TaskApi": "[2.0.0, 2.0.0]",
           "Ionide.ProjInfo.FCS": "[0.75.3, 0.75.3]",
-          "Microsoft.NET.StringTools": "[18.9.6, 18.9.6]",
+          "Microsoft.NET.StringTools": "[18.13.1, 18.13.1]",
           "Microsoft.VisualStudio.Threading.Only": "[18.7.23, 18.7.23]",
           "Nerdbank.MessagePack": "[1.4.108, 1.4.108]",
           "StreamJsonRpc": "[2.26.154, 2.26.154]"
