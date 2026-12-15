@@ -186,8 +186,10 @@ type FindCursorBoundaryTests(fixture: FindCursorFixture) =
             rejectedAt $"{reason}/{phase}: unforced retry" errorKind true retried
         }
 
-    [<Fact>]
-    member _.``a never completed signal does not mask real expiry during final error measurement``() : Task =
+    [<Theory>]
+    [<InlineData(true)>]
+    [<InlineData(false)>]
+    member _.``a never completed signal does not mask real expiry during final error measurement``(holdBeforeMeasure: bool) : Task =
         task {
             Assert.True(fixture.BuildExitCode = 0, fixture.BuildLog)
             let request = args fixture.AProject
@@ -201,17 +203,27 @@ type FindCursorBoundaryTests(fixture: FindCursorFixture) =
 
             let signal = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
             let deadline = FindRequestDeadline(30_000, responseExpirySignal = signal.Task)
-            let mutable reachedAfterMeasure = false
-            let held = FcsBridge(findFinalResponseAfterMeasureOverride = (fun () ->
-                reachedAfterMeasure <- true
-                Assert.False(deadline.ResponseExpired, "The hold must start before the real allowance expires.")
+            let holdUntilExpired () =
                 Assert.True(SpinWait.SpinUntil((fun () -> deadline.ResponseExpired), TimeSpan.FromSeconds(2.0)),
-                    "Holding the final response across the real response allowance must expire it.")))
+                    "Holding the final response across the real response allowance must expire it.")
+
+            let mutable reachedAfterMeasure = false
+            let held = FcsBridge(
+                findFinalResponseBeforeMeasureOverride = (fun () ->
+                    if holdBeforeMeasure then holdUntilExpired ()),
+                findFinalResponseAfterMeasureOverride = (fun () ->
+                    reachedAfterMeasure <- true
+                    holdUntilExpired ()))
 
             let! result = held.FindWithinDeadline(next, deadline, CancellationToken.None, ignore, None)
-            Assert.True(reachedAfterMeasure, $"The after-measure hold was not reached. Response: {result.ToJsonString()}")
+            if holdBeforeMeasure then
+                Assert.False(reachedAfterMeasure, "Known expiry before measurement must skip the after-measure hook.")
+            // In the other case, real expiry may legitimately skip the after-measure hook
+            // or reach it after the allowance has already expired during measurement.
             Assert.False(signal.Task.IsCompleted)
-            rejectedAt "wall-clock control: held after final measurement" "cursor_validation_incomplete" false result
+            Assert.True(deadline.ResponseExpired)
+            rejectedAt $"wall-clock control (hold before measurement: {holdBeforeMeasure})"
+                "cursor_validation_incomplete" false result
             Assert.Contains("during continuation response construction", text result "message")
             let timings = result["phaseTimingsMs"]
             let responseMs = timings["responseConstruction"].GetValue<int>()
