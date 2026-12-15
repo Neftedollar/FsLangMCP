@@ -11,6 +11,74 @@ open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Symbols
 open FsLangMcp.Types
 
+/// FCS can report both the type identifier and its instantiated constructor
+/// (e.g. "inherit Base<int>") over the same name. Keep both symbol identities,
+/// but use the identifier as their shared site. Do not guess from text or from
+/// the start position alone: a qualified prefix or a nested type may also occur.
+let internal siteRangeForProject (uses: FSharpSymbolUse array) (canContinue: unit -> bool) matchesUse =
+    let key (u: FSharpSymbolUse) =
+        let r = u.Range
+        struct (r.FileName, r.StartLine, r.StartColumn)
+
+    let endsBefore (first: FSharpSymbolUse) (second: FSharpSymbolUse) =
+        let a = first.Range
+        let b = second.Range
+        (a.EndLine, a.EndColumn) < (b.EndLine, b.EndColumn)
+
+    let genericConstructorOwner (u: FSharpSymbolUse) =
+        try
+            match u.Symbol with
+            | :? FSharpMemberOrFunctionOrValue as ctor when u.IsFromUse && ctor.IsConstructor ->
+                ctor.DeclaringEntity
+                |> Option.filter (fun entity -> not entity.IsUnresolved && entity.GenericParameters.Count > 0)
+            | _ -> None
+        with _ -> None // Never collapse a site on the strength of incomplete metadata.
+
+    let sameType (owner: FSharpEntity) (candidate: FSharpSymbol) =
+        try
+            match candidate with
+            | :? FSharpEntity as entity when not entity.IsUnresolved && entity.IsFSharpAbbreviation ->
+                let target = entity.AbbreviatedType.StripAbbreviations()
+                target.HasTypeDefinition && owner.IsEffectivelySameAs target.TypeDefinition
+            | _ -> owner.IsEffectivelySameAs candidate
+        with _ -> false
+
+    // Build only for candidate matches. FCS use order is not a contract,
+    // and a linked file may bind to a different type in each project.
+    let pairedUses =
+        lazy
+            let types = Dictionary<_, FSharpSymbolUse>()
+            let constructors = Dictionary<_, FSharpSymbolUse>()
+            for u in uses do
+                if not (canContinue ()) then
+                    raise (TimeoutException("The find deadline expired while indexing type references."))
+                if u.IsFromType && u.Symbol :? FSharpEntity then
+                    types[key u] <- u
+                elif u.IsFromUse && (u.Symbol :? FSharpMemberOrFunctionOrValue) && u.Symbol.DisplayName = "``.ctor``" then
+                    constructors[key u] <- u
+            types, constructors
+
+    fun (u: FSharpSymbolUse) ->
+        match genericConstructorOwner u with
+        | Some owner ->
+            let types, _ = pairedUses.Value
+            match types.TryGetValue(key u) with
+            | true, typeUse when endsBefore typeUse u && canContinue ()
+                                 && sameType owner typeUse.Symbol && matchesUse typeUse ->
+                typeUse.Range
+            | _ -> u.Range
+        | None when u.IsFromUse && (u.Symbol :? FSharpEntity) ->
+            // First-class constructor: the type use spans Base<int> and
+            // the constructor use spans just Base (the reverse of inherit).
+            let _, constructors = pairedUses.Value
+            match constructors.TryGetValue(key u) with
+            | true, ctor when endsBefore ctor u && canContinue () && matchesUse ctor ->
+                match genericConstructorOwner ctor with
+                | Some owner when sameType owner u.Symbol -> ctor.Range
+                | _ -> u.Range
+            | _ -> u.Range
+        | None -> u.Range
+
 /// The testable, source-free boundary between FCS and the inventory accumulator.
 type InventorySite =
     { File: string
@@ -242,15 +310,18 @@ type Collector
         (
             projectIndex: int,
             uses: FSharpSymbolUse array,
-            matches: string -> bool -> FSharpSymbol -> bool,
+            matches: string -> bool -> FSharpSymbolUse -> bool,
             canContinue: unit -> bool
         ) =
+        // Inventories expose counts only. The shared range can affect a query
+        // only if that query also matched the identifier at this location.
+        let siteRange = siteRangeForProject uses canContinue (fun _ -> true)
         this.ObserveUses(
             projectIndex,
             uses,
-            (fun query isExact symbolUse -> matches query isExact symbolUse.Symbol),
+            matches,
             (fun symbolUse ->
-                let location = symbolUse.Range
+                let location = siteRange symbolUse
                 let identity, fullName = symbolIdentity symbolUse.Symbol
 
                 { File = location.FileName

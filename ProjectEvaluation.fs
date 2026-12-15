@@ -39,8 +39,10 @@ let private protocolVersion = 1
 [<Literal>]
 let private maximumResponseCharacters = 16 * 1024 * 1024
 
-let private responseTooLarge () =
-    invalidOp "The evaluated project-options response exceeded the 16 Mi-character protocol limit."
+type private ResponseTooLargeException() =
+    inherit InvalidOperationException("The evaluated project-options response exceeded the 16 Mi-character protocol limit.")
+
+let private responseTooLarge () = raise (ResponseTooLargeException())
 
 // The default JSON encoder emits ASCII, so wire bytes and UTF-16 characters
 // coincide. Check the escaped size before the JSON writer rents token buffers.
@@ -197,6 +199,14 @@ let internal decodeResponse projectPath (text: string) =
 [<Literal>]
 let private assetsFailure = "resolve-package-assets-failed"
 
+[<Literal>]
+let private sizeFailure = "project-options-response-too-large"
+
+type internal ProjectOptionsSizeException(projectPath: string) =
+    inherit InvalidOperationException(
+        $"Unable to load F# project options for {projectPath}: evaluated project data exceeds the 16 Mi-character helper limit. A longer timeout will not help. Check for unusually large MSBuild items or properties in this project and its references."
+    )
+
 type internal PackageAssetsException(projectPath: string) =
     inherit InvalidOperationException(
         $"Unable to load F# project options for {projectPath}: ResolvePackageAssets failed while reading NuGet assets. Check the SDK selected in the project directory and run dotnet restore with the same SDK as the MCP server."
@@ -225,6 +235,16 @@ let internal loadWithAssetDiagnostics (notifications: IObservable<Types.Workspac
     else
         invalidOp "MSBuild did not return evaluated settings for the requested project."
 
+// Only the root is inspected by EvaluatedProjectModel. For referenced projects
+// the FCS mapper and cache fingerprint consume the typed compiler inputs, SDK
+// metadata and reference graph, not the full MSBuild item/property inventories.
+// Keep all rows in order, including CLR projects, and never slice a partial graph.
+let internal forTransport (projects: Types.ProjectOptions array) =
+    projects
+    |> Array.mapi (fun index project ->
+        if index = 0 then project
+        else { project with AllItems = Map.empty; AllProperties = Map.empty })
+
 // Only the short-lived child executes this function. It never starts the MCP
 // host or FSAC. Redirect incidental build output away from the protocol stream.
 let internal runHelper projectPath =
@@ -243,13 +263,18 @@ let internal runHelper projectPath =
 
             let exitCode, response =
                 match loadWithAssetDiagnostics loader.Notifications (fun () -> loader.LoadProjects([ fullPath ])) with
-                | Ok projects -> 0, encodeResponse fullPath projects
+                | Ok projects -> 0, encodeResponse fullPath (forTransport projects)
                 | Error marker -> 1, marker
 
             protocolOutput.Write(response)
             protocolOutput.Flush()
             exitCode
-        with ex ->
+        with
+        | :? ResponseTooLargeException ->
+            protocolOutput.Write(sizeFailure)
+            protocolOutput.Flush()
+            1
+        | ex ->
             Console.Error.WriteLine($"Project evaluation failed: {ex.Message}")
             1
     finally
@@ -289,6 +314,9 @@ let internal loadProjectsWithRunner
 
             if output.ExitCode = 1 && output.StandardOutput = assetsFailure then
                 raise (PackageAssetsException projectPath)
+
+            if output.ExitCode = 1 && output.StandardOutput = sizeFailure then
+                raise (ProjectOptionsSizeException projectPath)
 
             if output.ExitCode <> 0 then
                 let diagnostic =

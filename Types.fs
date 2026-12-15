@@ -420,9 +420,9 @@ type FcsProjectOutlineArgs =
       summaryOnly: bool option
       /// Opaque pagination cursor returned by a prior call. Agents must not construct this.
       cursor: string option
-      /// Regex applied to member names/signatures before truncation.
+      /// Regex on entry names or signatures before truncation, not file paths.
       filter: string option
-      /// OR-joined substring list applied to member names before truncation.
+      /// Match any case-insensitive substring in entry names or signatures, not file paths.
       nameContains: string list option
       /// End-to-end timeout in milliseconds, including FCS queue admission and project
       /// evaluation. Must be non-negative. Default: 60000.

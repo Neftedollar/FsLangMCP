@@ -262,6 +262,14 @@ categories partition that union. Per-project totals can likewise sum above globa
 The response makes this explicit with `categoryCountsMayOverlap=true`. Every query owns its own
 deduplication sets: overlapping query rows are independent results, not pieces of a union.
 
+When a name search matches both a generic type and its overlapping constructor
+(for example, `inherit Base<int>()`), the identifier is one physical site. Both
+semantic identities still contribute to `matchedSymbolCount`. Nested identifiers
+and unrelated qualifiers remain separate. Member-only searches retain constructor ranges.
+An exact short type name also matches implicit construction (for example,
+`Base(42)` without `new`) and constructor delegation. Passing a generic
+constructor as a function, as in `let make = Base<int>`, likewise counts once.
+
 Inventory has no pagination in v1. It rejects `member`/`field`/position selectors,
 `includeSiteTypes=true`, `contextLines>0`, `cursor`, unsupported kinds, and
 `queries` with `countsOnly=false`. If the complete production-serialized response would exceed
@@ -1216,6 +1224,11 @@ remainder. Negative values return `invalid_args` / `invalid_timeout`; zero retur
 `unknown` / `project_outline_timeout` before project evaluation starts.
 
 ### Coverage and filtered pagination (#243)
+
+`filter` is a regex on entry names or signatures. `nameContains` accepts a list of
+case-insensitive substrings; any one may match the name or signature. An entry must
+satisfy both filters if both are set. Neither searches paths: `LogCapture\.fs$`
+won't select a file by name. Use `fcs_file_outline(path)` for a known file.
 
 Read `status` together with the general `coverage` ledger. `filesRequested` reconciles into
 `filesScanned`, `filesTimedOut`, `filesFailed`, and `filesNotStarted`; `phases` and `issues` are
