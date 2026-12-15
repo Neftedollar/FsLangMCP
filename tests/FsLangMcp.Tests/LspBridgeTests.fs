@@ -2323,7 +2323,7 @@ let ``rename never asks for edits before FSAC confirms this document version`` (
                            ``params`` = {| textDocument = {| uri = path; version = number |} |} |})
                 Console.Out.Write("Content-Length: " + string (Encoding.UTF8.GetByteCount(frame)) + "\r\n\r\n" + frame)
                 Console.Out.Flush()
-            if version = 1 || version = 4 then
+            if version = 1 || version = 4 || version = 5 then
                 publish uri version
             else
                 publish (uri + ".other") version
@@ -2363,9 +2363,51 @@ let ``rename never asks for edits before FSAC confirms this document version`` (
             Assert.Equal("ok", recovered["status"].GetValue<string>())
             Assert.Equal("RR", File.ReadAllText(requests))
             Assert.Equal(disk, File.ReadAllText(source))
+
+            // An explicitly supplied buffer does not require a backing file.
+            // The fake returns null after acknowledging this version.
+            File.Delete(source)
+            let previewSource text =
+                bridge.RenamePreview({ path = source; line = 1; character = 5; newName = "total"; text = text })
+
+            let generation = recovered["sessionGeneration"].GetValue<int64>()
+            let! absent = previewSource None
+            Assert.Equal("file_not_found", absent["errorKind"].GetValue<string>())
+            Assert.False(absent["retryable"].GetValue<bool>())
+            Assert.Equal(generation, absent["sessionGeneration"].GetValue<int64>())
+            Assert.Equal("RR", File.ReadAllText(requests))
+
+            let! buffered = previewSource unsaved
+            Assert.Equal("no_symbol", buffered["status"].GetValue<string>())
+            Assert.Equal(generation, buffered["sessionGeneration"].GetValue<int64>())
+            Assert.Equal("RRR", File.ReadAllText(requests))
+            Assert.False(File.Exists(source))
         finally
             Directory.Delete(root, true)
     }
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``RenamePreview distinguishes a missing source from a lost session`` (missingParent: bool) : Task =
+    withWorkspaceLoadRecorder (fun root bridge -> task {
+        let project = Path.Combine(root, "App.fsproj")
+        let directory = if missingParent then Path.Combine(root, "gone") else root
+        let path = Path.Combine(directory, "Missing.fs")
+        File.WriteAllText(project, "<Project />")
+        let! selected = selectWorkspace bridge project true
+        Assert.Equal("ok", selected["status"].GetValue<string>())
+
+        let! preview =
+            bridge.RenamePreview({ path = path; line = 1; character = 5; newName = "total"; text = None })
+
+        Assert.Equal("infrastructure_error", preview["status"].GetValue<string>())
+        Assert.Equal("file_not_found", preview["errorKind"].GetValue<string>())
+        Assert.False(preview["retryable"].GetValue<bool>())
+        Assert.True(preview["contextMatched"].GetValue<bool>())
+        Assert.Equal(project, preview["activeProjectPath"].GetValue<string>())
+        Assert.True(preview["sessionGeneration"].GetValue<int64>() > 0L)
+    })
 
 [<Fact>]
 let ``RenamePreview reports missing FSAC executable as infrastructure error`` () : Task =

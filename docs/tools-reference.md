@@ -474,7 +474,12 @@ not supply diagnostics proven current for that buffer, not that there are no fix
 
 **Use when:** Checking blast radius before committing a rename. Request the `WorkspaceEdit` with `textDocument_rename`, then apply it in the client. Neither call writes files.
 
-If a nonexistent `path` has no buffer, the preview can return a retryable `infrastructure_error` / `disconnected` even in a healthy FSAC session. Check the absolute path and supply the buffer at a project-listed source path before assuming the child needs a restart.
+If the source or its parent directory is missing when the preview reads it,
+the response is `status: "infrastructure_error"`, `errorKind: "file_not_found"`,
+`retryable: false`. Correct the path or supply `text` at a project-listed
+source path. An unchanged retry or FSAC restart will not create the file.
+Version 0.21.0 returned retryable `disconnected` in this case. An actual
+transport disconnect remains retryable.
 
 ---
 

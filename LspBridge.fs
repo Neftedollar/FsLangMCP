@@ -88,6 +88,21 @@ let private releaseOnDispose (semaphore: SemaphoreSlim) =
     { new IDisposable with
         member _.Dispose() = semaphore.Release() |> ignore }
 
+// Only an absent source read is a caller-correctable path error. Startup
+// and transport failures may also throw IOException (or a subclass).
+type private MissingPreviewSource(cause: IOException) =
+    inherit IOException(cause.Message, cause)
+
+let private previewSourceText path providedText =
+    match providedText with
+    | Some _ -> providedText
+    | None ->
+        try
+            Some(File.ReadAllText(Path.GetFullPath(path)))
+        with
+        | :? FileNotFoundException as ex -> raise (MissingPreviewSource ex)
+        | :? DirectoryNotFoundException as ex -> raise (MissingPreviewSource ex)
+
 let rec private classifyRenameInfrastructureError (error: exn) =
     match error with
     // #192: must precede the InvalidOperationException arm — SdkNotFoundException
@@ -95,6 +110,7 @@ let rec private classifyRenameInfrastructureError (error: exn) =
     | SdkPreflight.SdkPinUnsatisfiable _ -> "sdk_not_found", false
     | :? TimeoutException -> "timeout", true
     | :? System.ComponentModel.Win32Exception -> "executable_missing", false
+    | :? MissingPreviewSource -> "file_not_found", false
     | :? IOException
     | :? ObjectDisposedException
     | :? EndOfStreamException -> "disconnected", true
@@ -2692,7 +2708,8 @@ type internal FsAutoCompleteBridge
     // Keep sync + invoke in one critical section so set_project cannot dispose the
     // captured JsonRpc while a request is in flight.
     member private this.WithDocument
-        (path: string, providedText: string option, methodName: string, mkParams: string -> JsonObject)
+        (path: string, providedText: string option, methodName: string, mkParams: string -> JsonObject,
+         ?preview: bool)
         : Task<JsonNode> =
         task {
             do! gate.WaitAsync()
@@ -2710,7 +2727,10 @@ type internal FsAutoCompleteBridge
                         // the previous buffer. Never expose those as a successful rename.
                         let! response =
                             if methodName = "textDocument/rename" then
-                                this.RenameDocumentUnsafe(jsonRpc, path, providedText, mkParams)
+                                let text =
+                                    if defaultArg preview false then previewSourceText path providedText
+                                    else providedText
+                                this.RenameDocumentUnsafe(jsonRpc, path, text, mkParams)
                             else
                                 task {
                                     let! uri = this.SyncDocument(jsonRpc, path, providedText)
@@ -3612,11 +3632,12 @@ type internal FsAutoCompleteBridge
                         args.path,
                         args.text,
                         "textDocument/rename",
-                        fun uri ->
+                        (fun uri ->
                             jobj
                                 [ "textDocument", jobj [ "uri", jstr uri ]
                                   "position", jobj [ "line", jint args.line; "character", jint args.character ]
-                                  "newName", jstr args.newName ]
+                                  "newName", jstr args.newName ]),
+                        preview = true
                     )
 
                 // WithDocument wraps the WorkspaceEdit as { status: "ok"; result }, or

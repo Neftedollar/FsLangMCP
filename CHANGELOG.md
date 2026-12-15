@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `fcs_rename_preview` still returns `status: "infrastructure_error"` when it
+  cannot read an absent source file or parent directory, but now reports
+  `errorKind: "file_not_found"` and `retryable: false` instead of the retryable
+  `disconnected` in 0.21.0. Correct the path or send the unsaved buffer in
+  `text`; do not restart FSAC for this error.
 - Limit the `find` symbol-use cache to two snapshots per project path within its
   existing 50-entry budget. This reduces retained history during repeated edits;
   returning to an evicted version triggers a fresh analysis.

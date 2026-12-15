@@ -359,7 +359,7 @@ dotnet tool restore
   may continue until FCS returns. Restart FsLangMCP to terminate a genuinely
   stuck in-process compiler operation.
 - For source queries, use the project that actually lists the file, including linked sources or project-listed files whose unsaved text you supply. An unrelated project does not make a file reachable. Use standalone script checking for `.fsx` files outside a project; it does not sweep the solution.
-- `fcs_rename_preview` can report retryable `infrastructure_error` / `disconnected` for a missing file without a buffer even when FSAC is still healthy. Check the path and buffer before restarting.
+- If `fcs_rename_preview` reports `file_not_found`, correct the path or send the unsaved buffer in `text`. Version 0.21.0 reported this case as `disconnected` even when FSAC was healthy.
 - `project_health` can summarize solution members; for an ambiguous directory, choose an explicit `.fsproj`, `.sln` or `.slnx`.
 - `dotnet tool update -g FsLangMcp` does not affect an already-running server process — it's long-lived once your MCP client spawns it. Call `fslangmcp_version` to confirm which version is actually running rather than assuming the on-disk one; version-sensitive testing needs a fresh MCP connection. See [`docs/troubleshooting.md`](docs/troubleshooting.md#version-skew-tools-behave-differently-than-expected).
 
