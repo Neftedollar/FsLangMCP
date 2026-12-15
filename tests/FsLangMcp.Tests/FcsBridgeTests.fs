@@ -3796,6 +3796,115 @@ let ``SymbolAtWord resolves the active public tool path from an unsaved buffer``
             if Directory.Exists tempRoot then Directory.Delete(tempRoot, true)
     }
 
+[<Fact>]
+let ``script ownership timeout preserves standalone inference but never downgrades a known compile item`` () : Task =
+    task {
+        let root = Path.Combine(Path.GetTempPath(), $"fslangmcp_script_owner_{Guid.NewGuid():N}")
+        try
+            let _, project = writeSimpleProject root "Owner" "value"
+            let compiled = Path.Combine(root, "Compiled.fsx")
+            let standalone = Path.Combine(root, "Standalone.fsx")
+            for path in [ compiled; standalone ] do
+                File.WriteAllText(path, "module Script\nlet answer = 42\n")
+            let projectXml = File.ReadAllText(project)
+            File.WriteAllText(project, projectXml.Replace("</ItemGroup>", """<Compile Include="../Compiled.fsx" /></ItemGroup>"""))
+
+            let bridge =
+                FcsBridge(projectOptionsCacheValidationBeforeComputeOverride = fun _ ->
+                    raise (TimeoutException("selected project refresh")))
+            let query path explicitProject token =
+                bridge.SymbolAtWord(
+                    { path = path; line = 1; word = Some "answer"; occurrence = None
+                      text = None; projectPath = explicitProject; projectOptions = None
+                      includeDocumentation = Some false },
+                    selectedProject = (project, token))
+            let! seeded = query compiled None CancellationToken.None
+            Assert.Equal("ionide-proj-info", seeded["optionsSource"].GetValue<string>())
+            let! result = query standalone None CancellationToken.None
+            Assert.Equal("ok", result["status"].GetValue<string>())
+            Assert.Equal("scriptInference", result["optionsSource"].GetValue<string>())
+            for path, explicitProject in [ compiled, None; standalone, Some project ] do
+                let! failure =
+                    Assert.ThrowsAsync<TimeoutException>(fun () -> query path explicitProject CancellationToken.None :> Task)
+                Assert.Equal("selected project refresh", failure.Message)
+            let! _ = Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> query standalone None (CancellationToken(true)) :> Task)
+            ()
+        finally
+            if Directory.Exists root then Directory.Delete(root, true)
+    }
+
+// ─── fcs_signature_help ─────────────────────────────────────────────────────
+
+[<Fact>]
+let ``SignatureHelp resolves instance overloads using UTF-16 coordinates`` () : Task =
+    task {
+        let tempRoot = Path.Combine(Path.GetTempPath(), $"fslangmcp_signature_{Guid.NewGuid()}")
+
+        try
+            let call = "let value = \"🙂\".IndexOf(\"x\")"
+            let sourcePath, projectPath = writeProjectWithSource tempRoot "Signatures" $"module M\n{call}\n"
+
+            let! result =
+                FcsBridge().SignatureHelp(
+                    { path = sourcePath
+                      line = 1
+                      character = call.IndexOf('(')
+                      text = None
+                      projectPath = Some projectPath
+                      projectOptions = None }
+                )
+
+            Assert.Equal("ok", result["status"].GetValue<string>())
+            let overloads = result["overloads"] :?> JsonArray
+
+            Assert.All(overloads, fun row ->
+                Assert.StartsWith("IndexOf(", row["signature"].GetValue<string>())
+                Assert.Equal("Microsoft.FSharp.Core.int", row["returnType"].GetValue<string>()))
+
+            let singleParameterTypes =
+                overloads
+                |> Seq.choose (fun row ->
+                    let parameters = row["parameters"] :?> JsonArray
+
+                    if parameters.Count = 1 then
+                        let parameter = parameters[0]
+                        Some(parameter["type"].GetValue<string>())
+                    else
+                        None)
+                |> Set.ofSeq
+
+            Assert.Contains("Microsoft.FSharp.Core.char", singleParameterTypes)
+            Assert.Contains("Microsoft.FSharp.Core.string", singleParameterTypes)
+        finally
+            if Directory.Exists tempRoot then Directory.Delete(tempRoot, true)
+    }
+
+[<Theory>]
+[<InlineData(0, 0, "no_overloads")>]
+[<InlineData(0, 1, "invalid_args")>]
+[<InlineData(1, 0, "invalid_args")>]
+let ``SignatureHelp validates coordinates against an empty unsaved buffer`` line character expectedStatus : Task =
+    task {
+        let tempRoot = Path.Combine(Path.GetTempPath(), $"fslangmcp_signature_empty_{Guid.NewGuid()}")
+
+        try
+            let sourcePath, projectPath = writeProjectWithSource tempRoot "Signatures" "module M\nlet value = 42\n"
+
+            let! result =
+                FcsBridge().SignatureHelp(
+                    { path = sourcePath
+                      line = line
+                      character = character
+                      text = Some ""
+                      projectPath = Some projectPath
+                      projectOptions = None }
+                )
+
+            Assert.Equal<string>(expectedStatus, result["status"].GetValue<string>())
+        finally
+            if Directory.Exists tempRoot then Directory.Delete(tempRoot, true)
+    }
+
 // ─── fcs_validate_snippet (#112) ─────────────────────────────────────────────
 
 [<Fact>]

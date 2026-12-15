@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from typing import NoReturn
+from urllib.parse import unquote, urlsplit
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -413,6 +414,89 @@ def paths_equal(left: str, right: Path) -> bool:
     return os.path.normcase(os.path.realpath(left)) == os.path.normcase(
         os.path.realpath(right)
     )
+
+
+def file_uri_path(uri: str) -> str:
+    parts = urlsplit(uri)
+    if parts.scheme != "file" or not parts.path.startswith("/") or parts.query or parts.fragment:
+        fail(f"rename returned an invalid file URI: {uri!r}")
+    path = unquote(parts.path)
+    if parts.netloc and parts.netloc.lower() != "localhost":
+        return f"//{parts.netloc}{path}"
+    if os.name == "nt" and re.match(r"^/[a-zA-Z]:/", path):
+        return path[1:]
+    return path
+
+
+def require_buffer_rename(
+    response: object,
+    *,
+    path: Path,
+    source: str,
+    expected_source: str,
+    expected_spans: list[tuple[int, int, int]],
+    new_name: str,
+    preview: bool,
+) -> None:
+    operation = "fcs_rename_preview" if preview else "textDocument_rename"
+    if not isinstance(response, dict) or response.get("status") != "ok":
+        fail(f"{operation} did not succeed on the unsaved buffer: {response!r}")
+
+    if preview:
+        files = response.get("files")
+        if not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict):
+            fail(f"{operation} did not preview exactly one file: {response!r}")
+        file_path = files[0].get("file")
+        edits = files[0].get("edits")
+    else:
+        result = response.get("result")
+        changes = result.get("changes") if isinstance(result, dict) else None
+        if not isinstance(changes, dict) or len(changes) != 1 or result.get("documentChanges"):
+            fail(f"{operation} did not return edits for exactly one file: {response!r}")
+        uri, edits = next(iter(changes.items()))
+        file_path = file_uri_path(uri)
+
+    if not isinstance(file_path, str) or not paths_equal(file_path, path):
+        fail(f"{operation} changed the wrong file: expected {path}, got {file_path!r}")
+
+    # This fixture has exactly one single-line edit per line. Compare complete
+    # ranges, then apply them to the buffer, preserving CRLF and UTF-16 columns.
+    if not isinstance(edits, list) or len(edits) != len(expected_spans):
+        fail(f"{operation} returned the wrong number of ranges: {edits!r}")
+    remaining = set(expected_spans)
+    lines = source.splitlines(keepends=True)
+    for edit in edits:
+        span = edit.get("range") if isinstance(edit, dict) else None
+        start = span.get("start") if isinstance(span, dict) else None
+        end = span.get("end") if isinstance(span, dict) else None
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            fail(f"{operation} returned an invalid range: {span!r}")
+        line, finish = start.get("line"), end.get("line")
+        first, last = start.get("character"), end.get("character")
+        if (
+            any(type(value) is not int for value in (line, finish, first, last))
+            or line != finish
+            or (line, first, last) not in remaining
+        ):
+            fail(f"{operation} returned an unexpected range: {span!r}; expected {expected_spans!r}")
+        remaining.remove((line, first, last))
+
+        replacement = new_name if preview else edit.get("newText")
+        if replacement != new_name:
+            fail(f"{operation} returned the wrong newText: {edit!r}")
+        original = lines[line].rstrip("\r\n")
+        utf16 = original.encode("utf-16-le")
+        updated = (
+            utf16[: 2 * first] + replacement.encode("utf-16-le") + utf16[2 * last :]
+        ).decode("utf-16-le")
+        if preview:
+            for key, expected in (("originalLineText", original), ("previewLineText", updated)):
+                if edit.get(key) != expected:
+                    fail(f"{operation} returned incorrect {key}: {edit!r}")
+        lines[line] = updated + lines[line][len(original) :]
+
+    if "".join(lines) != expected_source:
+        fail(f"{operation} did not produce the expected renamed buffer: {''.join(lines)!r}")
 
 
 def require_contextual_response(
@@ -909,6 +993,44 @@ let productName: string = "FsLangMCP"
                         f"payload={diagnostics!r}; server_stderr={mcp.stderr_tail()!r}"
                     )
                 time.sleep(0.25)
+
+            # The disk generation already opened `current`. Exercise two successive
+            # unsaved snapshots on that generation, with different identifier widths
+            # at the same declaration position so stale success cannot pass.
+            rename_source = """module FsLangMcp.Version
+
+let {name}: string = "smoke"
+let productName: string = "FsLangMCP"
+let current: string = {name}
+"""
+            new_name = "renamedBufferSmoke"
+            for tool_name, buffer_name in (
+                ("textDocument_rename", "currentInBuffer"),
+                ("fcs_rename_preview", "longerCurrentInBuffer"),
+            ):
+                source = rename_source.format(name=buffer_name)
+                response = invoke(
+                    tool_name,
+                    {
+                        "path": str(smoke_file),
+                        "line": 2,
+                        "character": 5,
+                        "newName": new_name,
+                        "text": source,
+                    },
+                )
+                generation = require_contextual_response(response, smoke_project, tool_name)
+                if generation != diagnostics_generation:
+                    fail(f"{tool_name} changed FSAC generation during an unsaved edit")
+                require_buffer_rename(
+                    response,
+                    path=smoke_file,
+                    source=source,
+                    expected_source=rename_source.format(name=new_name),
+                    expected_spans=[(2, 4, 4 + len(buffer_name)), (4, 22, 22 + len(buffer_name))],
+                    new_name=new_name,
+                    preview=tool_name == "fcs_rename_preview",
+                )
 
             smoke_file.write_text(original_smoke_source, encoding="utf-8")
             smoke_source_is_modified = False

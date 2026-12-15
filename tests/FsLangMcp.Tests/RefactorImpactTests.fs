@@ -336,6 +336,12 @@ let private refactorImpactWithActiveSolution
 
 // ─── Cross-project impact + covering tests ────────────────────────────────────────
 
+[<CollectionDefinition("FsLangMcp refactor impact pagination isolation", DisableParallelization = true)>]
+type ImpactPaginationIsolationCollection() = class end
+
+// The pagination case crosses both result limits under real response deadlines.
+// Keep its shared fixture out of contention with unrelated FCS-heavy collections.
+[<Collection("FsLangMcp refactor impact pagination isolation")>]
 type ImpactCrossProjectTests(fx: ImpactFixture, output: ITestOutputHelper) =
     interface IClassFixture<ImpactFixture>
 
@@ -399,11 +405,39 @@ type ImpactCrossProjectTests(fx: ImpactFixture, output: ITestOutputHelper) =
             // TestsForSymbol for at most 100. This fixture deliberately exceeds both.
             let! result = bridge.RefactorImpact(impactArgs fx.Slnx "paged" None)
 
-            let impact = result["impact"]
-            let tests = result["tests"]
+            let tryField (node: JsonNode) (key: string) =
+                match node with
+                | :? JsonObject as fields -> Option.ofObj fields[key]
+                | _ -> None
 
-            Assert.True((gi impact "totalSites" > 1000), "find fixture must exceed its internal page size")
-            Assert.True((gi tests "siteCount" > 100), "test fixture must exceed its internal page size")
+            let describeEnvelopeField key =
+                match tryField result key with
+                | Some (:? JsonValue as value) ->
+                    match value.TryGetValue<string>() with
+                    | true, text when text.Length > 512 -> text.Substring(0, 512) + "..."
+                    | true, text -> text
+                    | false, _ -> "<not a string>"
+                | Some _ -> "<not a string>"
+                | None -> "<missing>"
+
+            let require path =
+                path
+                |> List.fold (fun parent key -> parent |> Option.bind (fun node -> tryField node key)) (Some result)
+                |> Option.defaultWith (fun () ->
+                    let fieldPath = String.concat "." path
+                    let status = describeEnvelopeField "status"
+                    let stage = describeEnvelopeField "stage"
+                    let message = describeEnvelopeField "message"
+                    failwith $"RefactorImpact omitted '{fieldPath}' (status={status}; stage={stage}; message={message})")
+
+            let impact = require [ "impact" ]
+            let tests = require [ "tests" ]
+            let totalSites = (require [ "impact"; "totalSites" ]).GetValue<int>()
+            let testSiteCount = (require [ "tests"; "siteCount" ]).GetValue<int>()
+            require [ "tests"; "tests" ] |> ignore
+
+            Assert.True((totalSites > 1000), "find fixture must exceed its internal page size")
+            Assert.True((testSiteCount > 100), "test fixture must exceed its internal page size")
             Assert.Equal(100, (arr tests "tests").Length)
 
             Assert.NotEqual<string>("succeeded", gs result "status")
@@ -417,6 +451,26 @@ type ImpactCrossProjectTests(fx: ImpactFixture, output: ITestOutputHelper) =
             Assert.True(gb tests "truncated")
             Assert.True(gb tests["coverage"] "complete")
             Assert.False(gb tests "complete")
+        }
+
+    [<Fact>]
+    member _.``refactor_impact reports find response expiry without projecting impact or tests``() : Task =
+        task {
+            Assert.True((fx.BuildExitCode = 0), $"Fixture build failed (exit %d{fx.BuildExitCode}):\n%s{fx.BuildLog}")
+            let bridge = FcsBridge(findResponseDeadlineSignalOverride = (fun () -> Task.CompletedTask))
+
+            let! result = bridge.RefactorImpact(impactArgs fx.Slnx "paged" None)
+
+            Assert.Equal("partial", gs result "status")
+            Assert.Equal("find-sweep", gs result "stage")
+            Assert.Contains("response-construction deadline expired", gs result "message")
+            Assert.Contains("Restart without a cursor after narrowing the request", gs result "message")
+            Assert.Null(result["impact"])
+            Assert.Null(result["tests"])
+
+            result["complete"]
+            |> Option.ofObj
+            |> Option.iter (fun complete -> Assert.False(complete.GetValue<bool>()))
         }
 
     [<Fact>]

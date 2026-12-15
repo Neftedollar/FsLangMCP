@@ -25,6 +25,29 @@ type ScriptFailure =
 
 exception private ScriptSdkResolutionException of string
 
+let private runDotnet (path: string) remaining arguments =
+    FsLangMcp.ProcessRunner.runAsyncInDirectory
+        (FsLangMcp.SdkPreflight.resolveDotnetBinary ()) arguments
+        (Path.GetDirectoryName(path)) ["DOTNET_CLI_UI_LANGUAGE", "en-US"]
+        (remaining ()) CancellationToken.None
+
+// FCS may retain an SDK choice after global.json changes. Ask the muxer
+// in the source directory and pass the resulting directory back to FCS.
+let internal tryResolveSdkDirectory (path: string) remaining ensureActive =
+    task {
+        let! sdkInfo = runDotnet path remaining ["--info"]
+        ensureActive ()
+        let sdkDirectory =
+            sdkInfo.StandardOutput.Split('\n')
+            |> Array.tryPick (fun line ->
+                let line = line.Trim()
+                if line.StartsWith("Base Path:", StringComparison.Ordinal) then
+                    Some(line.Substring("Base Path:".Length).Trim())
+                else None)
+            |> Option.filter Directory.Exists
+        return if sdkInfo.ExitCode = 0 then sdkDirectory else None
+    }
+
 /// Resolving #r "nuget:" can retain non-cancellable compiler/restore work. A timed
 /// out caller must not release admission while that work is still running. Each
 /// bridge owns one script slot, released only by the actual worker's finally.
@@ -62,27 +85,14 @@ type Runner(checker: FSharpChecker, ?beforeCheckOverride: unit -> Task) =
                                     // an expired caller cannot leak another worker.
                                     FsLangMcp.SdkPreflight.ensure [Path.GetDirectoryName(path)]
                                     ensureActive ()
-                                    let runDotnet arguments =
-                                        FsLangMcp.ProcessRunner.runAsyncInDirectory
-                                            (FsLangMcp.SdkPreflight.resolveDotnetBinary ()) arguments
-                                            (Path.GetDirectoryName(path)) ["DOTNET_CLI_UI_LANGUAGE", "en-US"]
-                                            (timeout - elapsed.Elapsed) CancellationToken.None
-                                    let! sdkInfo = runDotnet ["--info"]
-                                    ensureActive ()
-                                    let sdkDirectory =
-                                        sdkInfo.StandardOutput.Split('\n')
-                                        |> Array.tryPick (fun line ->
-                                            let line = line.Trim()
-                                            if line.StartsWith("Base Path:", StringComparison.Ordinal) then
-                                                Some(line.Substring("Base Path:".Length).Trim())
-                                            else None)
-                                        |> Option.filter Directory.Exists
+                                    let remaining () = timeout - elapsed.Elapsed
+                                    let! sdkDirectory = tryResolveSdkDirectory path remaining ensureActive
                                     let! sdkDirectory =
                                         task {
                                             match sdkDirectory with
-                                            | Some directory when sdkInfo.ExitCode = 0 -> return directory
+                                            | Some directory -> return directory
                                             | _ ->
-                                                let! version = runDotnet ["--version"]
+                                                let! version = runDotnet path remaining ["--version"]
                                                 return raise (ScriptSdkResolutionException(
                                                     "Could not resolve the .NET SDK for this script. "
                                                     + version.StandardOutput + version.StandardError))

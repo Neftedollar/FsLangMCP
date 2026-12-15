@@ -171,7 +171,8 @@ let private normalizeSeparators (path: string) =
 let private hasSegment (segment: string) (path: string) =
     let separator: string = string Path.DirectorySeparatorChar
     let normalized = normalizeSeparators path
-    normalized.Contains($"%s{separator}%s{segment}%s{separator}", StringComparison.OrdinalIgnoreCase)
+    normalized.StartsWith($"{segment}{separator}", StringComparison.OrdinalIgnoreCase)
+    || normalized.Contains($"%s{separator}%s{segment}%s{separator}", StringComparison.OrdinalIgnoreCase)
     || normalized.EndsWith($"%s{separator}%s{segment}", StringComparison.OrdinalIgnoreCase)
 
 let internal isGeneratedFile (path: string) =
@@ -201,33 +202,33 @@ let private isTestResultArtifact (path: string) =
     || hasSegment "test-results" path
     || hasSegment "coverage" path
 
-let private isTestSource (path: string) =
+let private isTestFileName (path: string) =
     let fileName = Path.GetFileNameWithoutExtension(path)
-    let normalized = normalizeSeparators path
 
     // A case-insensitive EndsWith("Test") also classifies Contest.fs,
     // Latest.fs, and Protest.fs as tests. Keep conventional camel/Pascal
     // suffixes precise while still supporting explicit delimiter conventions.
-    let hasTestName =
-        fileName.Equals("Test", StringComparison.OrdinalIgnoreCase)
-        || fileName.Equals("Tests", StringComparison.OrdinalIgnoreCase)
-        || fileName.EndsWith("Test", StringComparison.Ordinal)
-        || fileName.EndsWith("Tests", StringComparison.Ordinal)
-        || fileName.EndsWith("_test", StringComparison.OrdinalIgnoreCase)
-        || fileName.EndsWith("_tests", StringComparison.OrdinalIgnoreCase)
-        || fileName.EndsWith("-test", StringComparison.OrdinalIgnoreCase)
-        || fileName.EndsWith("-tests", StringComparison.OrdinalIgnoreCase)
+    fileName.Equals("Test", StringComparison.OrdinalIgnoreCase)
+    || fileName.Equals("Tests", StringComparison.OrdinalIgnoreCase)
+    || fileName.EndsWith("Test", StringComparison.Ordinal)
+    || fileName.EndsWith("Tests", StringComparison.Ordinal)
+    || fileName.EndsWith("_test", StringComparison.OrdinalIgnoreCase)
+    || fileName.EndsWith("_tests", StringComparison.OrdinalIgnoreCase)
+    || fileName.EndsWith("-test", StringComparison.OrdinalIgnoreCase)
+    || fileName.EndsWith("-tests", StringComparison.OrdinalIgnoreCase)
 
-    hasTestName
-    || normalized.Contains($"%c{Path.DirectorySeparatorChar}tests%c{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-
-let private isWithinWorkspace (workspaceRoot: string) (path: string) =
+let private tryWorkspaceRelativePath (workspaceRoot: string) (path: string) =
     let relative = Path.GetRelativePath(workspaceRoot, path)
     let parentPrefix = $"..%c{Path.DirectorySeparatorChar}"
 
-    not (Path.IsPathRooted relative)
-    && not (relative.Equals("..", StringComparison.Ordinal))
-    && not (relative.StartsWith(parentPrefix, StringComparison.Ordinal))
+    if
+        Path.IsPathRooted relative
+        || relative.Equals("..", StringComparison.Ordinal)
+        || relative.StartsWith(parentPrefix, StringComparison.Ordinal)
+    then
+        None
+    else
+        Some relative
 
 let private reasonToString reason =
     match reason with
@@ -339,14 +340,18 @@ let private classifyFile (workspaceRoot: string) (options: ScanFilterOptions) (f
     // trailing separators; trimming a root turns it into an empty/drive-relative path.
     let fullWorkspaceRoot = Path.GetFullPath(workspaceRoot)
     let fullPath = Path.GetFullPath(path)
+    let workspaceRelativePath = tryWorkspaceRelativePath fullWorkspaceRoot fullPath
+    // A checkout can live under a tool cache. Only directories inside the
+    // workspace classify its sources; external paths retain the full check.
+    let directoryScopePath = Option.defaultValue path workspaceRelativePath
     // Only callers that explicitly opt into project-model linked inputs may
     // cross the workspace boundary. Directory/review scans keep this flag off.
     let externalLinkedFileAllowed = options.IncludeExternalLinkedFiles && file.Link.IsSome
 
     if not (isFsFile path) then Some UnsupportedExtension
-    elif hasSegment ".git" path then Some GitDirectory
-    elif hasSegment ".claude" path || hasSegment ".codex" path then Some ToolCacheDirectory
-    elif isTestResultArtifact path then Some TestResultArtifact
+    elif hasSegment ".git" directoryScopePath then Some GitDirectory
+    elif hasSegment ".claude" directoryScopePath || hasSegment ".codex" directoryScopePath then Some ToolCacheDirectory
+    elif isTestResultArtifact directoryScopePath then Some TestResultArtifact
     elif isTemporaryFile path then Some TemporaryFile
     // Classify by WHAT a file is before WHERE it lives: generated sources live
     // under obj/ (App.AssemblyInfo.fs, *.AssemblyAttributes.fs), so testing the
@@ -358,11 +363,11 @@ let private classifyFile (workspaceRoot: string) (options: ScanFilterOptions) (f
         if options.IncludeGenerated then None else Some DesignerFile
     elif isGeneratedFile path then
         if options.IncludeGenerated then None else Some GeneratedFile
-    elif hasSegment "obj" path || hasSegment "bin" path then
+    elif hasSegment "obj" directoryScopePath || hasSegment "bin" directoryScopePath then
         if options.IncludeObjBin then None else Some ObjOrBinDirectory
-    elif isTestSource path && not options.IncludeTests then Some TestSource
+    elif not options.IncludeTests && (isTestFileName path || hasSegment "tests" directoryScopePath) then Some TestSource
     elif file.Link.IsSome && not options.IncludeExternalLinkedFiles then Some ExternalLinkedFile
-    elif not (isWithinWorkspace fullWorkspaceRoot fullPath) && not externalLinkedFileAllowed then Some OutsideWorkspace
+    elif workspaceRelativePath.IsNone && not externalLinkedFileAllowed then Some OutsideWorkspace
     else None
 
 let internal filterProjectFiles workspaceRoot options files =

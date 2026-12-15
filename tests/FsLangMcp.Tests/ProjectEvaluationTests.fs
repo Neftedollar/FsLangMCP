@@ -401,6 +401,50 @@ let ``helper process failures cannot become usable project options`` (exitCode: 
     }
 
 [<Fact>]
+let ``only a matching asset reader failure without project rows selects the hint`` () =
+    let load reason rows =
+        let events = Event<Types.WorkspaceProjectState>()
+        ProjectEvaluation.loadWithAssetDiagnostics events.Publish (fun () ->
+            events.Trigger(Types.WorkspaceProjectState.Failed(projectPath, reason))
+            List.toSeq rows)
+
+    let taskFrame = "Microsoft.NET.Build.Tasks.ResolvePackageAssets.CacheWriter..ctor"
+    let lockFrame = "NuGet.ProjectModel.LockFile.GetTarget"
+    let both = lockFrame + Environment.NewLine + taskFrame
+    let generic detail = Types.GetProjectOptionsErrors.GenericError(projectPath, detail)
+    let matching = generic both
+    let settings = [ projectPath ]
+    Assert.Equal(Ok [| projectPath |], load matching settings)
+    Assert.Equal(Error "resolve-package-assets-failed", load matching [])
+
+    for unrelated in
+        [ generic taskFrame
+          generic lockFrame
+          generic null
+          Types.GetProjectOptionsErrors.InvalidExtraProjectInfos(projectPath, both) ] do
+        Assert.Throws<InvalidOperationException>(fun () -> load unrelated [] |> ignore) |> ignore
+
+[<Fact>]
+let ``the asset reader failure carries only a recovery hint across the helper boundary`` () : Task =
+    task {
+        let output =
+            { successfulOutput "resolve-package-assets-failed" with
+                ExitCode = 1
+                StandardError = "private build output must not become client advice" }
+
+        let operation = ProjectEvaluation.loadProjectsWithRunner projectPath ignore (fun _ -> Task.FromResult(output))
+        let! error = Assert.ThrowsAnyAsync<InvalidOperationException>(fun () -> operation :> Task)
+        Assert.Contains("ResolvePackageAssets", error.Message)
+        Assert.Contains("dotnet restore", error.Message)
+        Assert.DoesNotContain("private build output", error.Message)
+
+        let other = { output with StandardOutput = ""; StandardError = "ResolvePackageAssets" }
+        let generic = ProjectEvaluation.loadProjectsWithRunner projectPath ignore (fun _ -> Task.FromResult(other))
+        let! unrelated = Assert.ThrowsAsync<InvalidOperationException>(fun () -> generic :> Task)
+        Assert.DoesNotContain("dotnet restore", unrelated.Message)
+    }
+
+[<Fact>]
 let ``actual helper preserves FSharp and CLR references compile inputs and imported settings`` () : Task =
     task {
         let fixture = Directory.CreateTempSubdirectory("fslangmcp_evaluation_graph_")

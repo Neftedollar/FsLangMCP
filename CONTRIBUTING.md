@@ -39,15 +39,20 @@ dotnet run --project docs/FsLangMcp.Docs.fsproj -- watch
 
 Every public Markdown page needs Nacara front matter with at least `title`. The public allow-list, routes, and menus are explicit in `docs/Site.fs`; operational files such as `docs/process.md`, `docs/workflows/`, and launch drafts are intentionally not published. Adding a public page therefore requires both the Markdown file and its entry in `Site.fs`.
 
+For release changes, update [the roadmap](docs/roadmap.md) and [the release evidence matrix](docs/release-evidence.md). Both are repository-only pages: link to their GitHub URLs from public site pages. Validate docs and run `python3 scripts/audit-tool-descriptions.py` when you change tool help. Run the [stdio input-schema tests](scripts/tests/test_input_schema_e2e.py) against the built or extracted server to check what the client actually sees; XML comments and a successful build alone do not prove schema discovery.
+
 ### First production publish (one time)
 
 The deployment job writes the generated site to the `gh-pages` branch. After that branch has been created by the first successful run, a repository administrator must open **Settings → Pages**, select **Deploy from a branch**, choose **`gh-pages`** and **`/(root)`**, then save. GitHub documents the exact steps in [Configuring a publishing source](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site). Later documentation changes on `main` publish automatically.
 
 ## Adding a new MCP tool
 
-The v0.19.0 surface ships 35 tools that all follow the same registration shape. To add another:
+The current 35-tool surface follows one registration pattern. For 1.0 readiness,
+keep the existing tools and input shapes. Do not regenerate the released
+`input-schema-0.21.0.json` fixture to make a changed schema pass: document and
+review any intended contract change first. For an approved addition:
 
-1. **Define the args record in `Types.fs`** with `///` doc-comments on every field. Use current records such as `FindArgs` and `CheckArgs` as style templates. Defaults stated in `///` text must match the actual `defaultArg` call site in the handler.
+1. **Define the args record in `Types.fs`** with `///` doc-comments on every field. Use current records such as `FindToolArgs` and `CheckArgs` as style templates. Defaults stated in `///` text must match the handler. Include coordinate bases, units, and compatibility fields that are accepted but ignored.
 
 2. **Implement the handler** as a `member` on `FcsBridge` (in-process FCS work) or `FsAutoCompleteBridge` (LSP-shaped proxies). Return `Task<JsonNode>`. Reuse `jobj` / `jstr` / `jint` / `jbool` helpers from `Types.fs` for response construction.
 

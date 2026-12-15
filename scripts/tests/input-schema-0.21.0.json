@@ -1,0 +1,1347 @@
+{
+  "check": {
+    "properties": {
+      "compact": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "fileGlob": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "maxDiagnostics": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "mode": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "scope": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "severity": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snippet": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snippetPosition": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "speed": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "timeoutMs": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_analyzer_diagnostics": {
+    "properties": {
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "severity": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_analyzer_setup_preview": {
+    "properties": {
+      "analyzerPackages": {
+        "items": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_check_compile_order": {
+    "properties": {
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "symbol": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_create_file_plan": {
+    "properties": {
+      "afterFile": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "fileName": {
+        "type": "string"
+      },
+      "namespaceOrModule": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "fileName"
+    ],
+    "type": "object"
+  },
+  "fcs_dead_code": {
+    "properties": {
+      "includePublic": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_diagnostic_fixes": {
+    "properties": {
+      "character": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "line": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "path": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "type": "object"
+  },
+  "fcs_explain_diagnostic": {
+    "properties": {
+      "character": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "code": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "errorNumber": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "line": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "message": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_file_outline": {
+    "properties": {
+      "includeLocal": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includePrivate": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "path": {
+        "type": "string"
+      },
+      "projectOptions": {
+        "items": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "summaryOnly": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "type": "object"
+  },
+  "fcs_get_project_options": {
+    "properties": {
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_make_internal_visible": {
+    "properties": {
+      "character": {
+        "type": "integer"
+      },
+      "line": {
+        "type": "integer"
+      },
+      "path": {
+        "type": "string"
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path",
+      "line",
+      "character"
+    ],
+    "type": "object"
+  },
+  "fcs_nuget_members": {
+    "properties": {
+      "cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "includeNonPublic": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "packageId": {
+        "type": "string"
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "typeName": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "packageId",
+      "typeName"
+    ],
+    "type": "object"
+  },
+  "fcs_nuget_types": {
+    "properties": {
+      "cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "includeNonPublic": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "packageId": {
+        "type": "string"
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "packageId"
+    ],
+    "type": "object"
+  },
+  "fcs_project_outline": {
+    "properties": {
+      "cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "filter": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "includeGeneratedFiles": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includePrivate": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includeTests": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxFiles": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "maxResultsPerFile": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "nameContains": {
+        "items": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "summaryOnly": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "timeoutMs": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "workspacePath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_public_api": {
+    "properties": {
+      "cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "includeInternal": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "namespaceFilter": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_refactor_impact": {
+    "properties": {
+      "character": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "kind": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "line": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "newName": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "symbol": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_referenced_symbols": {
+    "properties": {
+      "cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "includeNonPublic": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "query": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "type": "object"
+  },
+  "fcs_rename_preview": {
+    "properties": {
+      "character": {
+        "type": "integer"
+      },
+      "line": {
+        "type": "integer"
+      },
+      "newName": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path",
+      "line",
+      "character",
+      "newName"
+    ],
+    "type": "object"
+  },
+  "fcs_review_scan": {
+    "properties": {
+      "categories": {
+        "items": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "path": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fcs_signature_help": {
+    "properties": {
+      "character": {
+        "type": "integer"
+      },
+      "line": {
+        "type": "integer"
+      },
+      "path": {
+        "type": "string"
+      },
+      "projectOptions": {
+        "items": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path",
+      "line",
+      "character"
+    ],
+    "type": "object"
+  },
+  "fcs_signature_status": {
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "type": "object"
+  },
+  "fcs_suggest_open": {
+    "properties": {
+      "includeReferences": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "path": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectOptions": {
+        "items": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "symbolName": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "symbolName"
+    ],
+    "type": "object"
+  },
+  "fcs_symbol_at_word": {
+    "properties": {
+      "includeDocumentation": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "line": {
+        "type": "integer"
+      },
+      "occurrence": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "path": {
+        "type": "string"
+      },
+      "projectOptions": {
+        "items": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "word": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path",
+      "line"
+    ],
+    "type": "object"
+  },
+  "fcs_tests_for_symbol": {
+    "properties": {
+      "cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "exact": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "path": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "symbolQuery": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "timeoutMs": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "symbolQuery"
+    ],
+    "type": "object"
+  },
+  "find": {
+    "properties": {
+      "character": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "contextLines": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "countsOnly": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "exact": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "field": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "includeDeclaration": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includeInfo": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includePerProject": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includeSiteTypes": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "kind": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "line": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "maxResults": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "member": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "occurrence": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "path": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "queries": {
+        "items": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "query": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "scope": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "timeoutMs": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "word": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fsharp_project_inspect": {
+    "properties": {
+      "includeGeneratedFiles": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includePackageDetails": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includeResolvedOptions": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "scope": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "workspacePath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fsharp_runtime_status": {
+    "properties": {
+      "includeAssemblyCounts": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includeChildProcesses": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includeFcsCacheStats": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "includeProcessIds": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "fsharp_signature_data": {
+    "properties": {
+      "character": {
+        "type": "integer"
+      },
+      "line": {
+        "type": "integer"
+      },
+      "path": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path",
+      "line",
+      "character"
+    ],
+    "type": "object"
+  },
+  "fslangmcp_version": {
+    "properties": {
+      "_placeholder": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "project_health": {
+    "properties": {
+      "compileCheck": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "projectPath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "scope": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "workspacePath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "set_project": {
+    "properties": {
+      "projectPath": {
+        "type": "string"
+      },
+      "restartLsp": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "workspacePath": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "projectPath"
+    ],
+    "type": "object"
+  },
+  "textDocument_codeAction": {
+    "properties": {
+      "character": {
+        "type": "integer"
+      },
+      "line": {
+        "type": "integer"
+      },
+      "path": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path",
+      "line",
+      "character"
+    ],
+    "type": "object"
+  },
+  "textDocument_completion": {
+    "properties": {
+      "character": {
+        "type": "integer"
+      },
+      "line": {
+        "type": "integer"
+      },
+      "path": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "triggerCharacter": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path",
+      "line",
+      "character"
+    ],
+    "type": "object"
+  },
+  "textDocument_formatting": {
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "type": "object"
+  },
+  "textDocument_rename": {
+    "properties": {
+      "character": {
+        "type": "integer"
+      },
+      "line": {
+        "type": "integer"
+      },
+      "newName": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "path",
+      "line",
+      "character",
+      "newName"
+    ],
+    "type": "object"
+  }
+}
