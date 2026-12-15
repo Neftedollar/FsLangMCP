@@ -18599,7 +18599,7 @@ type internal FcsBridge
             invalidArgs
                 "fcs_analyzer_diagnostics needs a project context: pass projectPath (.fsproj/.sln/.slnx) or call set_project first."
         | Some _ when not (AnalyzerDiagnostics.isSupportedSeverity args.severity) ->
-            invalidArgs "fcs_analyzer_diagnostics severity must be error, warning (warn), or info (information)."
+            invalidArgs "fcs_analyzer_diagnostics severity must be error, warning (warn), info (information), or hint."
         | Some target ->
             let projects = SolutionParsing.discoverProjects target
 

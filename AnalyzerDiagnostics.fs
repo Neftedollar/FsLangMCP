@@ -217,6 +217,7 @@ let internal isSupportedSeverity severity =
     | None
     | Some "error"
     | Some "warning"
+    | Some "hint" // Keep the documented filter even though SARIF note/none normalize to info.
     | Some "info" -> true
     | Some _ -> false // Not in the normalized diagnostic vocabulary.
 

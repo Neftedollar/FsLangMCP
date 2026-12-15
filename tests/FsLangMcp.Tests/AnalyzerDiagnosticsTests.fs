@@ -119,7 +119,7 @@ let private fixtureSarif =
 
 // ── Bridge orchestration ────────────────────────────────────────────────────────────────
 
-let private runStdio root path disableRun projectPath =
+let private runStdio root path disableRun projectPath severity =
     task {
         let executable = if OperatingSystem.IsWindows() then "FsLangMcp.exe" else "FsLangMcp"
         let psi = ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, executable))
@@ -153,11 +153,11 @@ let private runStdio root path disableRun projectPath =
             Assert.Equal(1, gi (JsonNode.Parse(initialized)) "id")
             do! send """{"jsonrpc":"2.0","method":"notifications/initialized"}"""
 
-            let projectPathJson = (jstr projectPath).ToJsonString()
+            let arguments = jobj [ "projectPath", jstr projectPath; "severity", jstr severity ]
 
             do!
                 send
-                    $"""{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"fcs_analyzer_diagnostics","arguments":{{"projectPath":{projectPathJson}}}}}}}"""
+                    $"""{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"fcs_analyzer_diagnostics","arguments":{arguments.ToJsonString()}}}}}"""
 
             let! raw = server.StandardOutput.ReadLineAsync().WaitAsync(timeout)
             let response = JsonNode.Parse(raw)
@@ -204,15 +204,17 @@ let private emptySarif =
     """{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Ionide.Analyzers.Cli"}},"results":[],"invocations":[{"executionSuccessful":true}]}]}"""
 
 [<Theory>]
-[<InlineData(false)>]
-[<InlineData(true)>]
-let ``analyzer_diagnostics reports configured packages when the runner is unavailable or disabled`` disabled =
+[<InlineData(false, "")>]
+[<InlineData(true, "")>]
+[<InlineData(false, "hint")>]
+[<InlineData(true, "hint")>]
+let ``analyzer_diagnostics reports configured packages when the runner is unavailable or disabled`` disabled severity =
     task {
         let root = temporaryDirectory ()
 
         try
             let projectPath = writeProjectWithAnalyzer root
-            let! result = runStdio root root disabled projectPath
+            let! result = runStdio root root disabled projectPath severity
 
             Assert.Equal("analyzers_configured", gs result "status")
             Assert.True(gb result "analyzersConfigured")
@@ -362,6 +364,21 @@ let ``analyzer_diagnostics rejects an unsupported severity without probing the C
 
         Assert.Equal("invalid_args", gs result "status")
         Assert.Empty(invocations))
+
+[<Fact>]
+let ``analyzer_diagnostics accepts hint without remapping SARIF notes or none`` () =
+    withTempDir (fun root ->
+        let projectPath = writeProjectWithAnalyzer root
+        let report = fixtureSarif.Replace("\"level\": \"warning\"", "\"level\": \"none\"")
+        let run, reports = cliDouble (Map.ofList [ projectPath, (0, Some report) ])
+        let result =
+            FcsBridge().AnalyzerDiagnosticsUsing(adArgs (Some projectPath) (Some " HiNt ") None, false, run)
+
+        Assert.Equal("ok", gs result "status")
+        Assert.True(gb result "runnerAvailable")
+        Assert.Single(reports) |> ignore
+        Assert.Empty(arr result "diagnostics")
+        Assert.Equal(0, gi result["counts"] "total"))
 
 [<Fact>]
 let ``analyzer_diagnostics returns no_analyzers for a project without analyzers`` () : Task =
