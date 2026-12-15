@@ -7,6 +7,19 @@ prerelease. A missing or unrun check is **unverified**; a check with a wrong
 result or a missed limit is **failed**. A pass applies only to the artifact,
 environment, and assertions that were exercised.
 
+## 1.0.1 patch
+
+The [server changes](https://github.com/Neftedollar/FsLangMCP/pull/381) passed
+[1,216 tests](https://github.com/Neftedollar/FsLangMCP/actions/runs/49564287153)
+and [live checks on Linux, macOS and Windows](https://github.com/Neftedollar/FsLangMCP/actions/runs/49564286950)
+on main at `456a146`, before the version bump. The tag workflow independently tests
+the versioned package and checks its input schemas.
+
+On the [Orleans fixture](https://github.com/Neftedollar/FsLangMCP/pull/381#issuecomment-7737382327),
+the patched server analyzed all 13 projects and returned all ten expected sites
+across five pages. This verifies coverage, not cold-start latency. The limitations
+below remain; improved field-test diagnostics do not establish the cause of #199.
+
 ## Release decision
 
 The maintainer accepted the following limitations for 1.0.0 on December 15, 2026.

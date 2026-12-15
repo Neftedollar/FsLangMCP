@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-15
+
 ### Fixed
 
 - Large solution searches keep the full compiler graph without transporting unused
@@ -1397,7 +1399,8 @@ Three LSP-readiness issues closed (#102, #103, #104); all response shapes additi
   above), so it has no link definition either — 0.15.0 compares from the
   last version that actually was tagged, 0.13.2.
 -->
-[Unreleased]: https://github.com/Neftedollar/FsLangMCP/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Neftedollar/FsLangMCP/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/Neftedollar/FsLangMCP/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.21.0...v1.0.0
 [0.21.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.19.0...v0.20.0
