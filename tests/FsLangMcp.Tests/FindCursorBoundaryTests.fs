@@ -21,14 +21,17 @@ let private args project : FindArgs =
 
 let private text (node: JsonNode) (key: string) = node[key].GetValue<string>()
 
-let private rejected kind restart (node: JsonNode) =
+let private rejectedAt step kind restart (node: JsonNode) =
     Assert.Equal("invalid_cursor", text node "status")
-    Assert.Equal(kind, text node "errorKind")
+    let actual = text node "errorKind"
+    Assert.True((actual = kind), $"{step}: expected {kind}, got {actual}. Response: {node.ToJsonString()}")
     Assert.Equal(restart, node["paginationRestartRequired"].GetValue<bool>())
     Assert.Equal(not restart, node["retrySameCursor"].GetValue<bool>())
     Assert.Null(node["nextCursor"])
     Assert.Empty(node["sites"].AsArray())
     Assert.True(renderedLength node <= FindResponseBudget.MaxSerializedChars)
+
+let private rejected kind restart node = rejectedAt "cursor rejection" kind restart node
 
 let private solution extension members =
     if extension = "slnx" then
@@ -161,20 +164,61 @@ type FindCursorBoundaryTests(fixture: FindCursorFixture) =
                 | _ -> failwith "Unexpected test case"
             let expired = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
             let deadline = FindRequestDeadline(30_000, responseExpirySignal = expired.Task)
-            let mutable measured = false
+            let measured = ResizeArray<string>()
             let onMeasure step () =
+                measured.Add(step)
                 if step = phase then
-                    measured <- true
                     if expire then expired.TrySetResult(()) |> ignore
             let bridge = FcsBridge(
                 findFinalResponseBeforeMeasureOverride = onMeasure "before",
                 findFinalResponseAfterMeasureOverride = onMeasure "after")
             let! result = bridge.FindWithinDeadline(next, deadline, CancellationToken.None, ignore, None)
-            Assert.True(measured)
-            rejected (if expire then "cursor_validation_incomplete" else errorKind) (not expire) result
+            let expectedSteps = if expire && phase = "before" then "before" else "before,after"
+            Assert.Equal(expectedSteps, String.concat "," measured)
+            Assert.Equal(expire, expired.Task.IsCompleted)
+            rejectedAt $"{reason}/{phase} (signal completed: {expire})"
+                (if expire then "cursor_validation_incomplete" else errorKind) (not expire) result
+            if expire then
+                Assert.Contains("during continuation response construction", text result "message")
+
             // Retrying without injected expiry must yield the actual validation result.
             let! retried = FcsBridge().Find(next)
-            rejected errorKind true retried
+            rejectedAt $"{reason}/{phase}: unforced retry" errorKind true retried
+        }
+
+    [<Fact>]
+    member _.``a never completed signal does not mask real expiry during final error measurement``() : Task =
+        task {
+            Assert.True(fixture.BuildExitCode = 0, fixture.BuildLog)
+            let request = args fixture.AProject
+            let bridge = FcsBridge()
+            let! first = bridge.Find(request)
+            let rootCursor = text first "nextCursor"
+            let payload = match tryDecodeFind rootCursor with Ok payload -> payload | Error error -> failwith error.Message
+            let next = { request with cursor = Some(encodeFindV2 Int32.MaxValue payload.Query payload.Snapshot) }
+            let! unforced = bridge.Find(next)
+            rejectedAt "wall-clock control: unforced out-of-range request" "cursor_out_of_range" true unforced
+
+            let signal = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let deadline = FindRequestDeadline(30_000, responseExpirySignal = signal.Task)
+            let mutable reachedAfterMeasure = false
+            let held = FcsBridge(findFinalResponseAfterMeasureOverride = (fun () ->
+                reachedAfterMeasure <- true
+                Assert.False(deadline.ResponseExpired, "The hold must start before the real allowance expires.")
+                Assert.True(SpinWait.SpinUntil((fun () -> deadline.ResponseExpired), TimeSpan.FromSeconds(2.0)),
+                    "Holding the final response across the real response allowance must expire it.")))
+
+            let! result = held.FindWithinDeadline(next, deadline, CancellationToken.None, ignore, None)
+            Assert.True(reachedAfterMeasure, $"The after-measure hold was not reached. Response: {result.ToJsonString()}")
+            Assert.False(signal.Task.IsCompleted)
+            rejectedAt "wall-clock control: held after final measurement" "cursor_validation_incomplete" false result
+            Assert.Contains("during continuation response construction", text result "message")
+            let timings = result["phaseTimingsMs"]
+            let responseMs = timings["responseConstruction"].GetValue<int>()
+            Assert.True(responseMs >= deadline.ResponseAllowanceMs,
+                $"Expected the real response allowance ({deadline.ResponseAllowanceMs}ms) to elapse, got {responseMs}ms.")
+            Assert.True(result["elapsedMs"].GetValue<int>() < deadline.TimeoutMs,
+                "The separate response allowance must expire while the request still has time left.")
         }
 
     [<Theory>]

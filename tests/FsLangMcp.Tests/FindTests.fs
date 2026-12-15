@@ -2339,6 +2339,33 @@ type LinkedSourceFixture() =
                 with _ ->
                     ()
 
+let private requireCompleteLinkedSweep (label: string) (page: JsonNode) =
+    let status = gs page "status"
+    let coverage = page["coverage"]
+    let complete = not (isNull coverage) && coverage["complete"].GetValue<bool>()
+
+    if status <> "succeeded" || not complete then
+        let diagnostic (key: string) =
+            match page[key] with
+            | null -> "<missing or null>"
+            | value ->
+                let json = value.ToJsonString()
+                if json.Length > 4096 then json.Substring(0, 4096) + "..." else json
+
+        let details =
+            [ "outcome"; "coverage"; "scopeNote"; "error"; "resolution"; "perProject"; "phaseTimingsMs" ]
+            |> List.map (fun key -> $"{key}={diagnostic key}")
+            |> String.concat "\n"
+
+        Assert.Fail($"{label}: expected succeeded with complete coverage, got status={status}, complete={complete}.\n{details}")
+
+    Assert.Equal(5, gi coverage "projectsRequested")
+    Assert.Equal(5, gi coverage "projectsAnalyzed")
+
+    for phase in [ "target_discovery"; "project_sweep"; "response_construction" ] do
+        let evidence = Assert.Single(coverage["phases"].AsArray() |> Seq.filter (fun row -> gs row "phase" = phase))
+        Assert.Equal("complete", gs evidence "status")
+
 type FindLinkedSourceTests(fx: LinkedSourceFixture) =
     interface IClassFixture<LinkedSourceFixture>
 
@@ -2356,7 +2383,7 @@ type FindLinkedSourceTests(fx: LinkedSourceFixture) =
                         includeSiteTypes = Some true }
                 )
 
-            Assert.Equal("succeeded", gs find "status")
+            requireCompleteLinkedSweep "Linked Parcel" find
             Assert.Equal(5, gi find "projectsAnalyzed")
 
             // De-duplication by physical location is intact: ONE row, not one per project.
@@ -2408,23 +2435,18 @@ type FindLinkedSourceTests(fx: LinkedSourceFixture) =
                     maxResults = Some maxResults
                     cursor = cursor }
 
+            let requirePhysicalRows (seen: System.Collections.Generic.HashSet<int>) (page: JsonNode) =
+                Assert.Equal(crowdedUses.Length, gi page "totalSites")
+
+                for site in page["sites"].AsArray() do
+                    Assert.Equal(fx.SharedSource, gs site "file")
+                    Assert.Equal("field-set-literal", gs site "kind")
+                    let line = gi site["range"] "startLine"
+                    Assert.True(seen.Add(line), $"Duplicate CrowdedParcel row at {fx.SharedSource}:{line}.")
+
             let! largePage = largeBridge.Find(request 1000 None)
-            let status = gs largePage "status"
-
-            if status <> "succeeded" then
-                let diagnostic (key: string) =
-                    match largePage[key] with
-                    | null -> "<missing or null>"
-                    | value ->
-                        let json = value.ToJsonString()
-                        if json.Length > 4096 then json.Substring(0, 4096) + "..." else json
-
-                let details =
-                    [ "outcome"; "coverage"; "scopeNote"; "error"; "resolution"; "perProject" ]
-                    |> List.map (fun key -> $"{key}={diagnostic key}")
-                    |> String.concat "\n"
-
-                Assert.Fail($"Initial unpaginated find: expected succeeded, got {status}.\n{details}")
+            requireCompleteLinkedSweep "Initial unpaginated find" largePage
+            requirePhysicalRows (System.Collections.Generic.HashSet<int>()) largePage
 
             let targetFromLargePage =
                 (largePage["sites"] :?> JsonArray)
@@ -2441,11 +2463,14 @@ type FindLinkedSourceTests(fx: LinkedSourceFixture) =
             let mutable pages = 0
             let mutable sawBudgetBoundary = false
             let smallBridge = FcsBridge(findResponseBudgetCharsOverride = 12_000)
+            let seen = System.Collections.Generic.HashSet<int>()
 
             while isNull targetFromSmallPages && (cursor.IsSome || pages = 0) do
                 Assert.True(pages < 50, "small-page traversal must terminate")
                 let! page = smallBridge.Find(request 7 cursor)
                 pages <- pages + 1
+                requireCompleteLinkedSweep $"Small find page {pages}" page
+                requirePhysicalRows seen page
                 sawBudgetBoundary <- sawBudgetBoundary || page["sitesTruncatedByBudget"].GetValue<bool>()
 
                 targetFromSmallPages <-
