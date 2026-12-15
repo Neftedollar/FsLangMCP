@@ -64,12 +64,12 @@
       },
       "Nacara.Plugin.Highlight.TreeSitter": {
         "type": "Direct",
-        "requested": "[1.0.0-beta.3, 1.0.0-beta.3]",
-        "resolved": "1.0.0-beta.3",
-        "contentHash": "Uy5qoH7aQLQ7BVpOX/gBodg9Y5zHlbO5b8xWM2wfo9GXhDjXamycyQjIKkE5qxc2/ZA4hnAvMiQ7Iz4W/gFq3w==",
+        "requested": "[1.0.0-beta.5, 1.0.0-beta.5]",
+        "resolved": "1.0.0-beta.5",
+        "contentHash": "4k2+sB57I8LFdrnYqsghHvF8++eN8fV+FRfpM5gie7DSTMO2PjeJrRm1a7QEL3wztp2KTmH9GU65iD/A1dUgbg==",
         "dependencies": {
           "FSharp.Core": "10.1.300",
-          "Nacara.Core": "2.0.0-beta.6"
+          "Nacara.Core": "2.0.0-beta.7"
         }
       },
       "Nacara.Plugin.LinkValidator": {
