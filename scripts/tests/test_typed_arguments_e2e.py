@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.tests.test_sdk_pin_preflight_e2e import StdioClient, locate_server_dll
+from scripts.dogfood import StdioClient, locate_server_dll
 
 
 @unittest.skipUnless(shutil.which("dotnet"), "dotnet is not on PATH")

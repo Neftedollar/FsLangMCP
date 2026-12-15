@@ -21,43 +21,17 @@ acceptance guard silently evaporates.
 from __future__ import annotations
 
 import json
-import os
-import queue
 import shutil
-import subprocess
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-
-
-def canonical_path(value: str | Path) -> str:
-    r"""Compare paths, not spellings — apply to BOTH sides of any path equality.
-
-    A Windows CI runner sets TEMP to the 8.3 short form, so `tempfile.mkdtemp()`
-    handed this test `C:\Users\RUNNER~1\AppData\Local\Temp\...\global.json` while
-    the server echoed the same file back expanded, as
-    `C:\Users\runneradmin\...\global.json` — one file, two spellings, red job
-    (PR #200). Which side does the expanding is not worth encoding here: run both
-    through the same funnel and the question stops mattering.
-
-    `realpath` resolves 8.3 short names on Windows (it goes through
-    `nt._getfinalpathname`, i.e. `GetFinalPathNameByHandle`, which returns the
-    canonical long form) and follows the macOS `/var` -> `/private/var` symlink;
-    `normcase` absorbs Windows case and separator differences. Canonicalising only
-    one side would just move the bug.
-    """
-    return os.path.normcase(os.path.realpath(str(value)))
+from scripts.dogfood import StdioClient, canonical_path, locate_server_dll
 
 
 # No machine can have this installed, so the poisoned side of the assertion holds
 # regardless of which SDKs the host actually has.
 ABSENT_SDK_VERSION = "999.999.999"
-
-REQUEST_TIMEOUT_SECONDS = 120.0
 
 GLOBAL_JSON = json.dumps(
     {"sdk": {"version": ABSENT_SDK_VERSION, "rollForward": "disable"}}, indent=2
@@ -74,144 +48,6 @@ FSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
 """
 
 LIBRARY_FS = "module Poison.Library\n\nlet answer = 42\n"
-
-
-def locate_server_dll() -> Path | None:
-    override = os.environ.get("FSLANGMCP_SERVER_DLL")
-
-    if override:
-        # Resolve against the caller's cwd: the server is started inside a temp
-        # directory, so a relative path would not survive the spawn.
-        candidate = Path(override).resolve()
-
-        if not candidate.is_file():
-            # Setting the variable is an explicit "run this". Skipping here would let
-            # path drift (a TFM bump the workflow env missed) silently turn the
-            # dedicated CI step green while the acceptance guard evaporates. The skip
-            # below exists only for the pre-build discovery run, which never sets it.
-            raise FileNotFoundError(
-                f"FSLANGMCP_SERVER_DLL is set to {override!r} (resolved to {candidate}) "
-                "but no file is there — build the server or correct the path."
-            )
-
-        return candidate
-
-    for configuration in ("Release", "Debug"):
-        candidate = REPOSITORY_ROOT / "bin" / configuration / "net10.0" / "FsLangMcp.dll"
-
-        if candidate.is_file():
-            return candidate
-
-    return None
-
-
-class StdioClient:
-    """Minimal MCP stdio client: newline-delimited JSON-RPC over the child's pipes."""
-
-    def __init__(self, server_dll: Path, working_directory: Path) -> None:
-        self._process = subprocess.Popen(
-            ["dotnet", str(server_dll)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            cwd=str(working_directory),
-            text=True,
-            bufsize=1,
-        )
-        self._responses: "queue.Queue[str | None]" = queue.Queue()
-        self._next_id = 0
-        threading.Thread(target=self._pump_stdout, daemon=True).start()
-
-    def _pump_stdout(self) -> None:
-        assert self._process.stdout is not None
-
-        for line in self._process.stdout:
-            self._responses.put(line.rstrip("\n"))
-
-        self._responses.put(None)
-
-    def _write(self, payload: dict) -> None:
-        assert self._process.stdin is not None
-        self._process.stdin.write(json.dumps(payload) + "\n")
-        self._process.stdin.flush()
-
-    def notify(self, method: str, params: dict) -> None:
-        self._write({"jsonrpc": "2.0", "method": method, "params": params})
-
-    def request(self, method: str, params: dict) -> dict:
-        self._next_id += 1
-        request_id = self._next_id
-        self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
-
-        while True:
-            remaining = deadline - time.monotonic()
-
-            if remaining <= 0:
-                raise AssertionError(f"timed out waiting for a response to {method}")
-
-            line = self._responses.get(timeout=remaining)
-
-            if line is None:
-                raise AssertionError(
-                    f"the server closed stdout before answering {method} "
-                    f"(exit code {self._process.poll()})"
-                )
-
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError as error:
-                # Anything non-JSON on stdout is transport corruption — the exact
-                # failure mode #192 was first suspected of. Surface it, never skip it.
-                raise AssertionError(
-                    f"non-JSON line on the server's stdout while awaiting {method}: {line!r}"
-                ) from error
-
-            if message.get("id") == request_id:
-                return message
-
-    def call_tool(self, name: str, arguments: dict) -> tuple[dict, bool]:
-        """Returns (parsed tool payload, isError)."""
-        message = self.request("tools/call", {"name": name, "arguments": arguments})
-        result = message.get("result")
-
-        if result is None:
-            raise AssertionError(f"{name} returned no result: {message}")
-
-        text = result["content"][0]["text"]
-
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError:
-            # An `isError` result carries a non-JSON prefix; keep it visible.
-            payload = {"raw": text}
-
-        return payload, bool(result.get("isError", False))
-
-    @property
-    def alive(self) -> bool:
-        return self._process.poll() is None
-
-    def close(self) -> int | None:
-        if self._process.stdin is not None:
-            try:
-                self._process.stdin.close()
-            except OSError:
-                pass
-
-        try:
-            exit_code = self._process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self._process.kill()
-            exit_code = None
-
-        if self._process.stdout is not None:
-            try:
-                self._process.stdout.close()
-            except OSError:
-                pass
-
-        return exit_code
 
 
 @unittest.skipUnless(shutil.which("dotnet"), "dotnet is not on PATH")

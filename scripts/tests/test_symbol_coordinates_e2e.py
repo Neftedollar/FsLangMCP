@@ -11,12 +11,8 @@ import unittest
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
-from scripts.tests.test_sdk_pin_preflight_e2e import (
-    FSPROJ,
-    StdioClient,
-    canonical_path,
-    locate_server_dll,
-)
+from scripts.dogfood import StdioClient, canonical_path, locate_server_dll
+from scripts.tests.test_sdk_pin_preflight_e2e import FSPROJ
 
 SOURCE = "module Coordinates\nlet target = 10\nlet repeated = target + target\n"
 INT32 = "Microsoft.FSharp.Core.int"

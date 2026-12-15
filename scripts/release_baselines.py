@@ -14,14 +14,13 @@ import statistics
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
-    from .tests.test_sdk_pin_preflight_e2e import StdioClient, canonical_path
+    from .dogfood import StdioClient, canonical_path, connection
 else:
-    from tests.test_sdk_pin_preflight_e2e import StdioClient, canonical_path
+    from dogfood import StdioClient, canonical_path, connection
 
 SAMPLES = 5
 EXCEPTIONS = (AssertionError, KeyError, OSError, ValueError, TypeError, queue.Empty, subprocess.SubprocessError)
@@ -250,23 +249,6 @@ def unavailable(error: Exception) -> dict:
     return {"status": "unavailable", "errors": [f"{type(error).__name__}: {error}"]}
 
 
-@contextmanager
-def connection(server: Path, directory: Path):
-    client = StdioClient(server, directory)
-    try:
-        response = client.request("initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "release-baselines", "version": "1"},
-        })
-        version = response["result"]["serverInfo"]["version"]
-        if not isinstance(version, str) or not version:
-            raise ValueError("server version unavailable in initialize response")
-        client.notify("notifications/initialized", {})
-        yield client, version
-    finally:
-        client.close()
-
-
 def observe(client, tool, arguments, validate, *, timed: bool = False) -> dict:
     start = time.perf_counter()
 
@@ -330,7 +312,7 @@ def warm_run(server: Path, fixture: Fixture, *, default_warmup: bool) -> dict:
     command(["dotnet", "restore", str(fixture.selection), "-p:NuGetAudit=false"], directory)
     select = {"projectPath": str(fixture.selection), "restartLsp": False}
     find = {"query": "sample", "kind": "definition", "scope": "workspace"}
-    with connection(server, directory) as (client, version):
+    with connection(server, directory, client_name="release-baselines") as (client, version):
         setup = observe(client, "set_project", select, lambda reply: selection_evidence(reply, fixture))
         if default_warmup and setup["status"] != "unavailable":
             check_fields(setup["errors"], "semanticWarmup", setup.get("semanticWarmup") or {},
@@ -362,7 +344,7 @@ def cold_run(server: Path, fixture: Fixture) -> dict:
     samples = []
     for _ in range(SAMPLES):
         try:
-            with connection(server, directory) as (client, version):
+            with connection(server, directory, client_name="release-baselines") as (client, version):
                 sample = observe(client, "find", find, lambda reply: find_evidence(reply, fixture), timed=True)
                 runtime = runtime_observation(client, directory, version)
                 sample["runtime"] = runtime

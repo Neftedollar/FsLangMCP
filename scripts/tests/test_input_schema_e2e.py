@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.tests.test_sdk_pin_preflight_e2e import StdioClient, locate_server_dll
+from scripts.dogfood import StdioClient, locate_server_dll
 
 
 # Captured from the released 0.21.0 .nupkg with initialize -> tools/list.
