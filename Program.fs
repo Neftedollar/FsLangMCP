@@ -792,6 +792,9 @@ let private mainCore argv =
                 :> JsonNode
             )
 
+        let selectedFileProject ct =
+            bridge.CurrentProjectPath |> Option.map (fun path -> path, ct)
+
         let server =
             mcpServer {
                 name "fsharp-fsautocomplete"
@@ -928,7 +931,9 @@ let private mainCore argv =
                         "fcs_file_outline"
                         "Compact outline for one F# file. Start with summaryOnly=true (default): container headers and attributes, member counts, CustomOperation index, and parse/check diagnostics. Those diagnostics are a per-file signal, not a project verdict. summaryOnly=false adds signatures/accessibility/attributes; oversized output downgrades to summary. Filters locals/noise by default. Use fcs_project_outline for a project or find(kind=\"symbol\") for search."
                         (fun args (ct: CancellationToken) ->
-                            toolResult (fun () -> runLimited fcsGate ct (fun () -> fcsBridge.FileOutline args)))
+                            let selectedProject = selectedFileProject ct
+                            toolResult (fun () ->
+                                runLimited fcsGate ct (fun () -> fcsBridge.FileOutline(args, ?selectedProject = selectedProject))))
                     |> unwrapResult
                 )
 
@@ -1030,7 +1035,9 @@ let private mainCore argv =
                         "fcs_symbol_at_word"
                         "Tolerant FCS symbol lookup; prefer over exact-position hover/type queries. Input line and occurrence are 0-based; omitted/negative occurrence requires a unique candidate. Returns identity, kind, type and optional documentation. Output candidate line/columns are 0-based; definitionRange lines are 1-based, columns 0-based. End columns are exclusive. Supports unsaved text and explicit project context."
                         (fun args (ct: CancellationToken) ->
-                            toolResult (fun () -> runLimited fcsGate ct (fun () -> fcsBridge.SymbolAtWord args)))
+                            let selectedProject = selectedFileProject ct
+                            toolResult (fun () ->
+                                runLimited fcsGate ct (fun () -> fcsBridge.SymbolAtWord(args, ?selectedProject = selectedProject))))
                     |> unwrapResult
                 )
 
@@ -1071,16 +1078,9 @@ let private mainCore argv =
                         "fcs_signature_help"
                         "Low-level exact-position FCS signature help. Returns overloads/parameters around a call site. line/character are 0-based. Pass projectPath/projectOptions and 'text' when available."
                         (fun args (ct: CancellationToken) ->
-                            let isScript = String.Equals(Path.GetExtension(args.path), ".fsx", StringComparison.OrdinalIgnoreCase)
-                            let hasCommandLineOptions = args.projectOptions |> Option.exists (fun options -> not options.IsEmpty)
-
-                            let args =
-                                if args.projectPath.IsSome || hasCommandLineOptions || isScript then
-                                    args
-                                else
-                                    { args with projectPath = bridge.CurrentProjectPath }
-
-                            toolResult (fun () -> runLimited fcsGate ct (fun () -> fcsBridge.SignatureHelp args)))
+                            let selectedProject = selectedFileProject ct
+                            toolResult (fun () ->
+                                runLimited fcsGate ct (fun () -> fcsBridge.SignatureHelp(args, ?selectedProject = selectedProject))))
                     |> unwrapResult
                 )
 

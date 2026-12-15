@@ -5851,6 +5851,65 @@ type internal FcsBridge
                         return scriptOptions, "scriptInference"
         }
 
+    /// The selected project is only a default for these three interactive file
+    /// tools. Use the same evaluated options to test ownership and to check the
+    /// file: an XML Include or a directory match is not proof of membership.
+    member private this.ResolveFileToolOptions
+        (
+            path: string,
+            text: string,
+            projectPath: string option,
+            projectOptions: string list option,
+            selectedProject: string * CancellationToken
+        ) : Task<FSharpProjectOptions * string> =
+        task {
+            let selectedPath, ct = selectedProject
+            let hasCommandLineOptions = projectOptions |> Option.exists (fun options -> not options.IsEmpty)
+            let isScript = String.Equals(Path.GetExtension(path), ".fsx", StringComparison.OrdinalIgnoreCase)
+
+            ct.ThrowIfCancellationRequested()
+
+            let! ownedOptions =
+                task {
+                    match projectPath, hasCommandLineOptions, isScript with
+                    | None, false, false ->
+                        match explicitFsproj (Some selectedPath) with
+                        | None -> return None
+                        | Some fsproj ->
+                            try
+                                use waiter =
+                                    this.AcquireFsprojEntryWithinBudget(
+                                        fsproj, None, callerIsNeeded = (fun () -> not ct.IsCancellationRequested)
+                                    )
+                                let operation = waiter.Operation
+                                observeFault operation
+                                let! entry, _ = operation.WaitAsync(ct)
+                                let comparison =
+                                    if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase
+                                    else StringComparison.Ordinal
+
+                                let ownsFile =
+                                    entry.Options.SourceFiles
+                                    |> Array.exists (fun file -> String.Equals(normalizePath file, path, comparison))
+
+                                return if ownsFile then Some(entry.Options, entry.Source) else None
+                            with
+                            | :? TimeoutException as ex -> return raise ex
+                            | :? OperationCanceledException as ex -> return raise ex
+                            | _ ->
+                                // This probe is optional. Explicit project failures
+                                // still go through the original resolver unchanged.
+                                return None
+                    | _ -> return None // Explicit input and scripts use the original resolver.
+                }
+
+            ct.ThrowIfCancellationRequested()
+
+            match ownedOptions with
+            | Some context -> return context
+            | None -> return! this.ResolveProjectOptions(path, text, projectPath, projectOptions)
+        }
+
     member private this.PrepareCheckContextCore
         (
             path: string,
@@ -5858,7 +5917,8 @@ type internal FcsBridge
             projectPath: string option,
             projectOptions: string list option,
             resolvedOptions: (FSharpProjectOptions * string) option,
-            ensureCanContinue: unit -> unit
+            ensureCanContinue: unit -> unit,
+            ?selectedProject: string * CancellationToken
         ) : Task<
                 string * string * string * FSharpProjectOptions * FSharpParseFileResults * FSharpCheckFileResults option
              >
@@ -5871,9 +5931,11 @@ type internal FcsBridge
             ensureCanContinue ()
 
             let! options, optionsSource =
-                match resolvedOptions with
-                | Some context -> Task.FromResult context
-                | None ->
+                match resolvedOptions, selectedProject with
+                | Some context, _ -> Task.FromResult context
+                | None, Some selected ->
+                    this.ResolveFileToolOptions(fullPath, source, projectPath, projectOptions, selected)
+                | None, None ->
                     this.ResolveProjectOptions(
                         fullPath, source, projectPath, projectOptions, ensureCanContinue = ensureCanContinue
                     )
@@ -6260,7 +6322,8 @@ type internal FcsBridge
         (
             args: FcsFileOutlineArgs,
             resolvedOptions: (FSharpProjectOptions * string) option,
-            ensureCanContinue: unit -> unit
+            ensureCanContinue: unit -> unit,
+            ?selectedProject: string * CancellationToken
         ) : Task<JsonNode> =
         task {
             match validateSourcePath "fcs_file_outline" args.text args.path with
@@ -6274,7 +6337,8 @@ type internal FcsBridge
                         args.projectPath,
                         args.projectOptions,
                         resolvedOptions,
-                        ensureCanContinue
+                        ensureCanContinue,
+                        ?selectedProject = selectedProject
                     )
 
                 ensureCanContinue ()
@@ -6659,8 +6723,8 @@ type internal FcsBridge
                         return response :> JsonNode
         }
 
-    member this.FileOutline(args: FcsFileOutlineArgs) : Task<JsonNode> =
-        this.FileOutlineCore(args, None, ignore)
+    member this.FileOutline(args: FcsFileOutlineArgs, ?selectedProject: string * CancellationToken) : Task<JsonNode> =
+        this.FileOutlineCore(args, None, ignore, ?selectedProject = selectedProject)
 
     member this.ProjectSymbolUses(args: FcsProjectSymbolUsesArgs) : Task<JsonNode> =
         task {
@@ -13819,14 +13883,17 @@ type internal FcsBridge
                     this.BuildMakeInternalVisibleResult(path, args, source, checkResults)
         }
 
-    member this.SymbolAtWord(args: FcsSymbolAtWordArgs) : Task<JsonNode> =
+    member this.SymbolAtWord(args: FcsSymbolAtWordArgs, ?selectedProject: string * CancellationToken) : Task<JsonNode> =
         task {
             match validateSourcePath "fcs_symbol_at_word" args.text args.path with
             | Some err -> return err
             | None ->
 
             let! path, source, optionsSource, _, _, checkedResults =
-                this.PrepareCheckContext(args.path, args.text, args.projectPath, args.projectOptions)
+                this.PrepareCheckContextCore(
+                    args.path, args.text, args.projectPath, args.projectOptions, None, ignore,
+                    ?selectedProject = selectedProject
+                )
 
             match checkedResults with
             | None -> return jobj [ "status", jstr "aborted"; "message", jstr "Type checking was aborted." ] :> JsonNode
@@ -16399,7 +16466,7 @@ type internal FcsBridge
                       "overloads", JsonArray(overloads) :> JsonNode ]
                 :> JsonNode
 
-    member this.SignatureHelp(args: FcsSignatureHelpArgs) : Task<JsonNode> =
+    member this.SignatureHelp(args: FcsSignatureHelpArgs, ?selectedProject: string * CancellationToken) : Task<JsonNode> =
         task {
             match validateSourcePath "fcs_signature_help" args.text args.path with
             | Some err -> return err
@@ -16439,7 +16506,10 @@ type internal FcsBridge
                         let callSite = Position.mkPos (args.line + 1) column
 
                         let! options, optionsSource =
-                            this.ResolveProjectOptions(path, text, args.projectPath, args.projectOptions)
+                            match selectedProject with
+                            | Some selected ->
+                                this.ResolveFileToolOptions(path, text, args.projectPath, args.projectOptions, selected)
+                            | None -> this.ResolveProjectOptions(path, text, args.projectPath, args.projectOptions)
 
                         // Use the parse result returned alongside the type-check of this exact buffer.
                         let! parseResults, checkAnswer =

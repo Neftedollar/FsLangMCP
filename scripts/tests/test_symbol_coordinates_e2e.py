@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from xml.sax.saxutils import quoteattr
+from xml.sax.saxutils import escape, quoteattr
 
 from scripts.tests.test_sdk_pin_preflight_e2e import (
     FSPROJ,
@@ -248,50 +248,140 @@ class SymbolCoordinatesEndToEnd(unittest.TestCase):
                 result = self.signature_help(line, character, **project)
                 self.assertEqual("invalid_args", result["status"], result)
 
-    def test_signature_help_uses_selected_project_for_linked_source(self):
-        # No ancestor project covers the source. Only the selected project's compiler
-        # define activates the integer overload; the explicit project has no define.
+    def test_single_file_tools_use_selected_project_only_for_its_linked_source(self):
+        # No ancestor project covers this source. The selected project uses an
+        # evaluated MSBuild item, so reading literal Compile attributes is not enough.
         scratch = tempfile.TemporaryDirectory(prefix="fslangmcp_linked_signature_")
         self.addCleanup(scratch.cleanup)
-        self.source = Path(scratch.name) / "Library.fs"
+        linked = Path(scratch.name) / "Library.fs"
         call = "let value = Api.Pick(Unchecked.defaultof<_>)"
-        self.source.write_text("\n".join([
+        source = "\n".join([
             "module Coordinates", "type Api =", "#if SIGNATURE_CONTEXT",
             "    static member Pick(value: int) = value", "#else",
             "    static member Pick(value: string) = value", "#endif", call, "",
-        ]), encoding="utf-8")
-        project_text = FSPROJ.replace('Include="Library.fs"',
-                                      f'Include={quoteattr(str(self.source))} Link="Library.fs"')
-        self.project.write_text(project_text.replace(
+            "let useValue =", "    value", "",
+        ])
+        linked.write_text(source, encoding="utf-8")
+        self.project.write_text(FSPROJ.replace(
             "</TargetFramework>",
-            "</TargetFramework><DefineConstants>SIGNATURE_CONTEXT</DefineConstants>",
-        ), encoding="utf-8")
+            "</TargetFramework>\n"
+            "    <DefineConstants>SIGNATURE_CONTEXT</DefineConstants>\n"
+            f"    <LinkedSource>{escape(str(linked))}</LinkedSource>",
+        ).replace('Include="Library.fs"', 'Include="$(LinkedSource)" Link="Library.fs"'), encoding="utf-8")
         explicit = self.root / "explicit" / "Explicit.fsproj"
         explicit.parent.mkdir()
-        explicit.write_text(project_text, encoding="utf-8")
-        self.restore(self.project)
-        self.restore(explicit)
+        explicit.write_text(FSPROJ.replace(
+            'Include="Library.fs"', f'Include={quoteattr(str(linked))} Link="Library.fs"',
+        ), encoding="utf-8")
+        unrelated_project = self.root / "unrelated" / "Unrelated.fsproj"
+        unrelated_project.parent.mkdir()
+        unrelated_project.write_text(FSPROJ, encoding="utf-8")
+        unrelated = unrelated_project.with_name("Library.fs")
+        unrelated.write_text(source, encoding="utf-8")
+        for project in (self.project, explicit, unrelated_project):
+            self.restore(project)
 
-        selected, is_error = self.client.call_tool("set_project", {"projectPath": str(self.project)})
+        tool_calls = (
+            ("fcs_symbol_at_word", {"line": 7, "word": "Pick"}),
+            ("fcs_file_outline", {"summaryOnly": False}),
+            ("fcs_signature_help", {"line": 7, "character": call.index("(")}),
+        )
+        selected, is_error = self.client.call_tool("set_project", {
+            "projectPath": str(self.project), "restartLsp": False,
+        })
         self.assertFalse(is_error, selected)
         self.assertEqual("ok", selected["status"], selected)
+        self.assertTrue(selected["result"]["readiness"]["projectOptions"], selected)
 
-        for project_args, parameter_type in (({}, INT32), ({"projectPath": str(explicit)}, STRING)):
-            with self.subTest(project_args=project_args):
-                result = self.signature_help(7, call.index("("), **project_args)
+        options_result, is_error = self.client.call_tool("fcs_get_project_options", {
+            "projectPath": str(explicit),
+        })
+        self.assertFalse(is_error, options_result)
+        raw_options = {"projectOptions": options_result["otherOptions"] + [str(linked)]}
+        integer_branch = ("int", INT32, 4, "ionide-proj-info")
+        string_branch = ("string", STRING, 6, "ionide-proj-info")
+        raw_string_branch = ("string", STRING, 6, "commandLineArgs")
+        for case, path, project_args, type_name, parameter_type, declaration_line, options_source in (
+            ("explicit selected", linked, {"projectPath": str(self.project)}, *integer_branch),
+            ("explicit alternate", linked, {"projectPath": str(explicit)}, *string_branch),
+            ("selected", linked, {}, *integer_branch),
+            ("empty raw options", linked, {"projectOptions": []}, *integer_branch),
+            ("unrelated", unrelated, {}, *string_branch),
+            ("raw options", linked, raw_options, *raw_string_branch),
+            ("raw options and explicit path", linked, {**raw_options, "projectPath": str(self.project)},
+             *raw_string_branch),
+        ):
+            common = {"path": str(path), **project_args}
+            for tool, args in tool_calls:
+                with self.subTest(case=case, tool=tool):
+                    result, is_error = self.client.call_tool(tool, {**common, **args})
+                    self.assertFalse(is_error, result)
+                    status = "succeeded" if tool == "fcs_file_outline" else "ok"
+                    self.assertEqual(status, result["status"], result)
+                    self.assertEqual(canonical_path(path), canonical_path(result["file"]))
+                    if tool == "fcs_symbol_at_word":
+                        self.assertEqual(declaration_line, result["definitionRange"]["startLine"], result)
+                        self.assertRegex(result["typeString"], rf"\b{type_name}\b")
+                    elif tool == "fcs_file_outline":
+                        pick, = [entry for entry in result["entries"] if entry["name"] == "Pick"]
+                        self.assertEqual(declaration_line, pick["range"]["startLine"], pick)
+                        self.assertRegex(pick["signature"], rf"\b{type_name}\b")
+                    else:
+                        overload, = result["overloads"]
+                        self.assertTrue(overload["signature"].startswith("Pick("), overload)
+                        parameter, = overload["parameters"]
+                        self.assertEqual(parameter_type, parameter["type"])
+                    self.assertEqual(options_source, result["optionsSource"], result)
+
+        for path, type_name in ((linked, "int"), (unrelated, "string")):
+            with self.subTest(path=path, word="omitted"):
+                result, is_error = self.client.call_tool("fcs_symbol_at_word", {
+                    "path": str(path), "line": 10,
+                })
+                self.assertFalse(is_error, result)
                 self.assertEqual("ok", result["status"], result)
-                self.assertEqual("ionide-proj-info", result["optionsSource"], result)
-                overload, = result["overloads"]
-                self.assertTrue(overload["signature"].startswith("Pick("), overload)
-                parameter, = overload["parameters"]
-                self.assertEqual(parameter_type, parameter["type"])
+                self.assertEqual("value", result["candidate"]["text"], result)
+                self.assertRegex(result["typeString"], rf"\b{type_name}\b")
+
+        missing = self.root / "Missing.fsproj"
+        for tool, args in tool_calls:
+            with self.subTest(tool=tool, projectPath="missing"):
+                result, is_error = self.client.call_tool(tool, {
+                    "path": str(linked), "projectPath": str(missing), **args,
+                })
+                self.assertTrue(is_error, result)
+                self.assertIn(missing.name, result["message"])
 
         script_call = "let value = System.Math.Abs(-2)"
-        script = self.source.with_suffix(".fsx")
+        script = linked.with_suffix(".fsx")
         script.write_text(script_call + "\n", encoding="utf-8")
-        result = self.signature_help(0, script_call.index("("), path=str(script))
-        self.assertEqual("ok", result["status"], result)
-        self.assertEqual("scriptInference", result["optionsSource"], result)
+        for tool, args in (
+            ("fcs_symbol_at_word", {"line": 0, "word": "value"}),
+            ("fcs_file_outline", {"summaryOnly": False}),
+            ("fcs_signature_help", {"line": 0, "character": script_call.index("(")}),
+        ):
+            with self.subTest(tool=tool, path="script"):
+                result, is_error = self.client.call_tool(tool, {"path": str(script), **args})
+                self.assertFalse(is_error, result)
+                self.assertEqual("scriptInference", result["optionsSource"], result)
+
+        # A solution is not a selected file owner, even if its only project owns
+        # the file. Until the caller chooses an .fsproj, keep auto-discovery.
+        solution = self.root / "Coordinates.slnx"
+        solution.write_text(
+            '<Solution><Project Path="Coordinates.fsproj" /></Solution>\n', encoding="utf-8",
+        )
+        selected, is_error = self.client.call_tool("set_project", {
+            "projectPath": str(solution), "restartLsp": False,
+        })
+        self.assertFalse(is_error, selected)
+        self.assertEqual("ok", selected["status"], selected)
+        self.assertTrue(selected["result"]["solutionMode"], selected)
+        for tool, args in tool_calls:
+            with self.subTest(tool=tool, projectPath="selected solution"):
+                result, is_error = self.client.call_tool(tool, {"path": str(linked), **args})
+                self.assertFalse(is_error, result)
+                self.assertEqual("scriptInference", result["optionsSource"], result)
 
 
 if __name__ == "__main__":
