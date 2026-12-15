@@ -95,9 +95,9 @@
       },
       "StreamJsonRpc": {
         "type": "Direct",
-        "requested": "[2.26.150, 2.26.150]",
-        "resolved": "2.26.150",
-        "contentHash": "JDtGDKGWd6EK8Vqo/f6qxCmumqWJXTrvNa4nony1WrTGsORsmWtyC/qCgV5GFUYoXeNsGsYF9ALQCJvzHmqAqQ==",
+        "requested": "[2.26.154, 2.26.154]",
+        "resolved": "2.26.154",
+        "contentHash": "34vNevSUSTdtTpXlphL645DYVYLfoICevqvDDytZtzhvfj+hSlc9tFqs8peLrrqpe9tkP+FPb9uqHcOKcQlmZA==",
         "dependencies": {
           "MessagePack": "2.5.307",
           "Microsoft.VisualStudio.Threading.Only": "18.7.23",
@@ -704,7 +704,7 @@
           "Microsoft.NET.StringTools": "[18.9.6, 18.9.6]",
           "Microsoft.VisualStudio.Threading.Only": "[18.7.23, 18.7.23]",
           "Nerdbank.MessagePack": "[1.4.108, 1.4.108]",
-          "StreamJsonRpc": "[2.26.150, 2.26.150]"
+          "StreamJsonRpc": "[2.26.154, 2.26.154]"
         }
       }
     }
