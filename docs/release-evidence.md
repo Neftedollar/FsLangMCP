@@ -7,6 +7,28 @@ prerelease. A missing or unrun check is **unverified**; a check with a wrong
 result or a missed limit is **failed**. A pass applies only to the artifact,
 environment, and assertions that were exercised.
 
+## Release decision
+
+The maintainer accepted the following limitations for 1.0.0 on December 15, 2026.
+They remain follow-up work, not passing checks. The local RC8 measurements
+below used [b6f2bfc](https://github.com/Neftedollar/FsLangMCP/commit/b6f2bfc0e1ecbb72c4a6e46339872bc24f146c69),
+not the final tagged package.
+
+- **Cold search:** the five first field lookups took 7.891, 8.831, 8.473,
+  8.142 and 7.929 seconds on the reference hardware with default settings.
+  All returned three correct sites but exceeded 5 seconds (median 8.142 s).
+  The five repeat selections took 0.281, 0.275, 0.275, 0.269 and 0.268 seconds.
+  See the [measurement protocol](#performance-replay).
+- **Original client:** the six sequential and three overlapping direct stdio
+  sessions passed. They did not exercise [#121](https://github.com/Neftedollar/FsLangMCP/issues/121)
+  inside signed-in Claude Code on macOS.
+- **Independent use:** there was no dedicated third-party stability report for
+  a non-trivial project.
+- **Reliability:** one local parallel test returned zero of four field sites.
+  A four-thread run passed. Forced response expiry can also produce that
+  symptom with complete project coverage, but the original response did not
+  record enough evidence to establish the cause. Track [#199](https://github.com/Neftedollar/FsLangMCP/issues/199).
+
 ## Release gates
 
 | Gate | Evidence and status before final candidate verification |

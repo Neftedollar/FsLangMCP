@@ -2,13 +2,13 @@
 
 A living document. **Not a delivery contract** — priorities shift with real usage signal.
 
-## Current status (pre-1.0)
+## Current status
 
-The latest published release used as the baseline is [0.21.0](https://github.com/Neftedollar/FsLangMCP/releases/tag/v0.21.0), with **35 MCP tools**. The 1.0 work stabilizes those tools rather than adding new modes. The [release evidence](release-evidence.md) distinguishes the published baseline, working-build controls, and checks that still need the exact candidate artifact. A local prerelease is not a publication or a release approval.
+Version 1.0 stabilizes the **35 MCP tools** from [0.21.0](https://github.com/Neftedollar/FsLangMCP/releases/tag/v0.21.0). New modes are deferred to 1.x. Incompatible changes to documented inputs or results require a major version; consumers should tolerate new optional fields.
 
 ## 1.0 exit criteria
 
-Before cutting `1.0.0`, require the gates in the [release evidence matrix](release-evidence.md#release-gates). Preserve the complete 0.21.0 input shapes and documented result meanings. In 1.x, incompatible changes to documented inputs or results require a major version; consumers should tolerate new optional fields. A green local suite does not waive performance, platform, original-client, or adoption gates.
+The maintainer accepted four [known limitations](release-evidence.md#release-decision) for 1.0.0: the cold-search target, the original Claude Code replay, independent user evidence and one unexplained parallel test failure. The [release evidence matrix](release-evidence.md#release-gates) retains those checks for follow-up. Package, CI and live platform checks still apply.
 
 ### Issue triage
 
