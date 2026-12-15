@@ -266,6 +266,9 @@ When a name search matches both a generic type and its overlapping constructor
 (for example, `inherit Base<int>()`), the identifier is one physical site. Both
 semantic identities still contribute to `matchedSymbolCount`. Nested identifiers
 and unrelated qualifiers remain separate. Member-only searches retain constructor ranges.
+An exact short type name also matches implicit construction (for example,
+`Base(42)` without `new`) and constructor delegation. Passing a generic
+constructor as a function, as in `let make = Base<int>`, likewise counts once.
 
 Inventory has no pagination in v1. It rejects `member`/`field`/position selectors,
 `includeSiteTypes=true`, `contextLines>0`, `cursor`, unsupported kinds, and

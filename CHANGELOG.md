@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MSBuild inventories from referenced projects. A genuine helper size limit now
   reports a specific error instead of silently losing project settings (#379).
 - `find` counts one identifier where generic type and constructor references overlap,
-  including `inherit ResizeArray<int>()`. Symbol identities remain distinct (#380).
+  including `inherit ResizeArray<int>()`. Exact type-name queries also find
+  calls without `new` and constructor delegation. Symbol identities remain distinct (#380, #100).
 - Clarified that `fcs_project_outline` filters entry names and signatures, not file paths (#100).
 
 ### Tests and CI

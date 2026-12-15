@@ -15,7 +15,7 @@ open FsLangMcp.Types
 /// (e.g. "inherit Base<int>") over the same name. Keep both symbol identities,
 /// but use the identifier as their shared site. Do not guess from text or from
 /// the start position alone: a qualified prefix or a nested type may also occur.
-let internal siteRangeForProject (uses: FSharpSymbolUse array) (canContinue: unit -> bool) matchesType =
+let internal siteRangeForProject (uses: FSharpSymbolUse array) (canContinue: unit -> bool) matchesUse =
     let key (u: FSharpSymbolUse) =
         let r = u.Range
         struct (r.FileName, r.StartLine, r.StartColumn)
@@ -43,25 +43,39 @@ let internal siteRangeForProject (uses: FSharpSymbolUse array) (canContinue: uni
             | _ -> owner.IsEffectivelySameAs candidate
         with _ -> false
 
-    // Only a matching constructor needs this index. FCS use order is not a
-    // contract, and a linked file may bind to a different type in each project.
-    let typeUses =
+    // Build only for candidate matches. FCS use order is not a contract,
+    // and a linked file may bind to a different type in each project.
+    let pairedUses =
         lazy
-            let index = Dictionary<_, FSharpSymbolUse>()
+            let types = Dictionary<_, FSharpSymbolUse>()
+            let constructors = Dictionary<_, FSharpSymbolUse>()
             for u in uses do
                 if not (canContinue ()) then
                     raise (TimeoutException("The find deadline expired while indexing type references."))
                 if u.IsFromType && u.Symbol :? FSharpEntity then
-                    index[key u] <- u
-            index
+                    types[key u] <- u
+                elif u.IsFromUse && (u.Symbol :? FSharpMemberOrFunctionOrValue) && u.Symbol.DisplayName = "``.ctor``" then
+                    constructors[key u] <- u
+            types, constructors
 
     fun (u: FSharpSymbolUse) ->
         match genericConstructorOwner u with
         | Some owner ->
-            match typeUses.Value.TryGetValue(key u) with
+            let types, _ = pairedUses.Value
+            match types.TryGetValue(key u) with
             | true, typeUse when endsBefore typeUse u && canContinue ()
-                                 && sameType owner typeUse.Symbol && matchesType typeUse.Symbol ->
+                                 && sameType owner typeUse.Symbol && matchesUse typeUse ->
                 typeUse.Range
+            | _ -> u.Range
+        | None when u.IsFromUse && (u.Symbol :? FSharpEntity) ->
+            // First-class constructor: the type use spans Base<int> and
+            // the constructor use spans just Base (the reverse of inherit).
+            let _, constructors = pairedUses.Value
+            match constructors.TryGetValue(key u) with
+            | true, ctor when endsBefore ctor u && canContinue () && matchesUse ctor ->
+                match genericConstructorOwner ctor with
+                | Some owner when sameType owner u.Symbol -> ctor.Range
+                | _ -> u.Range
             | _ -> u.Range
         | None -> u.Range
 
@@ -296,7 +310,7 @@ type Collector
         (
             projectIndex: int,
             uses: FSharpSymbolUse array,
-            matches: string -> bool -> FSharpSymbol -> bool,
+            matches: string -> bool -> FSharpSymbolUse -> bool,
             canContinue: unit -> bool
         ) =
         // Inventories expose counts only. The shared range can affect a query
@@ -305,7 +319,7 @@ type Collector
         this.ObserveUses(
             projectIndex,
             uses,
-            (fun query isExact symbolUse -> matches query isExact symbolUse.Symbol),
+            matches,
             (fun symbolUse ->
                 let location = siteRange symbolUse
                 let identity, fullName = symbolIdentity symbolUse.Symbol

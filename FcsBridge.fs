@@ -8937,7 +8937,20 @@ type internal FcsBridge
                         else
                             true
 
-                    let siteRange = FindInventory.siteRangeForProject allUses canClassifyNext (symbolMatches query exact)
+                    // An implicit construction can have only a .ctor use, with
+                    // no entity use. Match its declaring type as well, but not
+                    // constructor declarations or unrelated member references.
+                    let matchesUse name isExact (u: FSharpSymbolUse) =
+                        symbolMatches name isExact u.Symbol
+                        || (isExact && u.IsFromUse &&
+                            match u.Symbol with
+                            | :? FSharpMemberOrFunctionOrValue as m when m.DisplayName = "``.ctor``" ->
+                                try
+                                    m.IsConstructor && (m.DeclaringEntity |> Option.exists (fun e -> symbolMatches name true e))
+                                with _ -> false
+                            | _ -> false)
+
+                    let siteRange = FindInventory.siteRangeForProject allUses canClassifyNext (matchesUse query exact)
 
                     let add (dottedField: bool) (symbolUse: FSharpSymbolUse) (siteKind: string) (overwrite: bool) (siteType: string) (typeStatus: string) =
                         let siteByKey = if dottedField then dottedFieldSites else siteByKey
@@ -8999,7 +9012,7 @@ type internal FcsBridge
 
                     match inventoryCollector with
                     | Some collector ->
-                        if not (collector.ObserveProject(sweepProjectIndex, allUses, symbolMatches, canClassifyNext)) then
+                        if not (collector.ObserveProject(sweepProjectIndex, allUses, matchesUse, canClassifyNext)) then
                             classificationExpired <- true
                     | None -> ()
 
@@ -9053,7 +9066,7 @@ type internal FcsBridge
                         while nameIndex < allUses.Length && canClassifyNext () do
                             let u = allUses[nameIndex]
 
-                            if symbolMatches query exact u.Symbol then
+                            if matchesUse query exact u then
                                 let passDefsOnly = (not wantDefsOnly) || u.IsFromDefinition
                                 let passDecl = wantDefsOnly || includeDeclaration || not u.IsFromDefinition
 

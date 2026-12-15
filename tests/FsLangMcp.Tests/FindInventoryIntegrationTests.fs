@@ -43,6 +43,18 @@ let ``find counts one identifier per generic base call while preserving construc
                    "let nested = new GenericBase<GenericBase<string>>(plain)"
                    "type Derived() = inherit ResizeArray<int>()"
                    "let items = new ResizeArray<int>()"
+                   "type Boxed<'T> ="
+                   "    val Item: 'T"
+                   "    new (x: 'T) = { Item = x }"
+                   "    new (x: 'T, _: int) = Boxed<'T>(x)"
+                   "let implicitUse = Boxed<string>(\"x\")"
+                   "let inferred = Boxed(1)"
+                   "let asFunction: int -> Boxed<int> = Boxed<int>"
+                   "let valueOnly = inferred.Item"
+                   "type Plain(x: int) ="
+                   "    new () = Plain(0)"
+                   "let basic = Plain(3)"
+                   "let parameterless = Plain()"
                    "module Marker ="
                    "    let one = 1"
                    "let value = Marker.one" |]
@@ -103,6 +115,25 @@ let ``find counts one identifier per generic base call while preserving construc
             Assert.Equal(2, number (batch["queries"][0]) "references")
             Assert.Equal(2, number (batch["queries"][0]) "matchedSymbolCount")
             Assert.Equal(2, number (batch["queries"][1]) "references")
+
+            // Implicit construction can report only a .ctor; a first-class
+            // constructor also has a type use which includes its type arguments.
+            for shortName in [ "Boxed"; "Plain" ] do
+                let expectedCalls =
+                    [| for index, line in Array.indexed source do
+                           for m in Text.RegularExpressions.Regex.Matches(line, shortName) do
+                               yield index + 1, m.Index, m.Index + m.Length |]
+                let qualified = "BaseCalls." + shortName
+                for query in [ shortName; qualified ] do
+                    let! found = bridge.Find { request with query = query }
+                    Assert.True(found["resultSetComplete"].GetValue<bool>(), found.ToJsonString())
+                    Assert.Equal<(int * int * int)>(expectedCalls, ranges found)
+                let! declarations = bridge.Find { request with query = shortName; kind = Some "definition" }
+                Assert.Equal<(int * int * int)>(expectedCalls[..0], ranges declarations)
+                let! counts = bridge.Find(request, inventoryQueries = [| shortName; qualified |])
+                for item in counts["queries"].AsArray() do
+                    Assert.Equal(expectedCalls.Length - 1, number item "references")
+                    Assert.Equal(1, number item "definitions")
 
             // Same start is not enough: the qualifier and its value remain two sites.
             let! distinct = bridge.Find { request with query = "Marker"; exact = Some false }
