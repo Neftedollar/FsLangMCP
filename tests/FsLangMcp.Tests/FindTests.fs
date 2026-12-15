@@ -381,6 +381,9 @@ let private findSymbolArgs (domainFs: string) (domainFsproj: string) (query: str
 
 // ─────────────────────────────────────────────────────────────────────────────────
 
+// These scope and coverage assertions require completed responses under the
+// real find deadline. Do not race unrelated project builds in the test host.
+[<Collection("FsLangMcp find cursor boundary deadline isolation")>]
 type FindTests(fx: FindFixture, output: ITestOutputHelper) =
     interface IClassFixture<FindFixture>
 
@@ -1279,6 +1282,8 @@ type FindTests(fx: FindFixture, output: ITestOutputHelper) =
                         path = Some fx.DomainFs }
                 )
 
+            if gs find "status" <> "succeeded" then
+                output.WriteLine(find.ToJsonString())
             Assert.Equal("succeeded", gs find "status")
             Assert.Equal("auto", gs find "scope")
             Assert.Equal(1, gi find "projectsSwept")
