@@ -1127,7 +1127,10 @@ applies. A selected solution is not a single file's compiler context: let the to
 project or pass the compiling `.fsproj` explicitly, especially for a shared linked file.
 A linked `.fsx` listed as a compile item uses the project's references and defines.
 Standalone `.fsx` files can still use script inference; selecting a project does not make
-unlisted scripts part of it.
+unlisted scripts part of it. If the selected project cannot be evaluated, a script previously
+known to be a compile item in the options cache reports the failure. Otherwise normal
+discovery can return `optionsSource: "scriptInference"`. That result does not verify project
+defines or references. Pass the owning `.fsproj` explicitly when they matter.
 
 If a new buffer is not in the evaluated compile list, supply the correct absolute path and
 owning `.fsproj`, add the source in the right compilation order if intended, and retry with the

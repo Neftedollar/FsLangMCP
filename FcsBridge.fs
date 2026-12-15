@@ -5913,6 +5913,13 @@ type internal FcsBridge
                         match explicitFsproj (Some selectedPath) with
                         | None -> return None
                         | Some fsproj ->
+                            let ownsFile (entry: ProjectOptionsCacheEntry) =
+                                let comparison =
+                                    if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase
+                                    else StringComparison.Ordinal
+                                entry.Options.SourceFiles
+                                |> Array.exists (fun file -> String.Equals(normalizePath file, path, comparison))
+
                             try
                                 use waiter =
                                     this.AcquireFsprojEntryWithinBudget(
@@ -5921,18 +5928,18 @@ type internal FcsBridge
                                 let operation = waiter.Operation
                                 observeFault operation
                                 let! entry, _ = operation.WaitAsync(ct)
-                                let comparison =
-                                    if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase
-                                    else StringComparison.Ordinal
-
-                                let ownsFile =
-                                    entry.Options.SourceFiles
-                                    |> Array.exists (fun file -> String.Equals(normalizePath file, path, comparison))
-
-                                return if ownsFile then Some(entry.Options, entry.Source) else None
+                                return if ownsFile entry then Some(entry.Options, entry.Source) else None
                             with
-                            | :? TimeoutException as ex -> return raise ex
                             | :? OperationCanceledException as ex -> return raise ex
+                            | ex when String.Equals(Path.GetExtension(path), ".fsx", StringComparison.OrdinalIgnoreCase) ->
+                                // A failed optional probe must not block a standalone
+                                // script. Prior membership can veto a downgrade but
+                                // must never supply stale compiler options.
+                                if optionsCache.TryGet(makeFsprojOptionsCacheKey fsproj) |> Option.exists ownsFile then
+                                    return raise ex
+                                else
+                                    return None
+                            | :? TimeoutException as ex -> return raise ex
                             | _ ->
                                 // This probe is optional. Explicit project failures
                                 // still go through the original resolver unchanged.
