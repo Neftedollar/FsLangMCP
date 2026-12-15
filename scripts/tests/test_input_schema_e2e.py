@@ -113,6 +113,16 @@ class InputSchemaEndToEnd(unittest.TestCase):
         self.assertIn("exactly one candidate", word_lookup)
         self.assertNotIn("first match", word_lookup)
 
+    def test_find_kind_help_distinguishes_symbol_lookup_from_definitions_only(self):
+        description = self.description("find", "kind").lower()
+        self.assertRegex(description, r"\bsymbol\b[^.;]*\bdefinitions and references\b")
+
+    def test_make_internal_visible_tool_help_does_not_offer_column_selection(self):
+        tool = next(tool for tool in self.tools if tool["name"] == "fcs_make_internal_visible")
+        description = tool["description"].lower()
+        self.assertIn("by line", description)
+        self.assertRegex(description, r"\bcharacter\b[^.;]*\bignored\b")
+
     def test_suggest_open_help_requires_project_context_and_identifies_ignored_fields(self):
         tool = "fcs_suggest_open"
         with self.subTest(field="projectPath"):

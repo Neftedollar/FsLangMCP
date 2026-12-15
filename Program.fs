@@ -940,7 +940,7 @@ let private mainCore argv =
                 tool (
                     TypedToolDiagnostics.define<FcsMakeInternalVisibleArgs>
                         "fcs_make_internal_visible"
-                        "Drop the `private` keyword from a declaration at `(line, character)`. Returns a non-destructive workspace edit `{ status, edits, appliedPreview, originalLineText }` — does NOT write the file. Use before tests need to call internals. Returns `{ status: 'no_action', reason }` on no symbol or no recognized modifier. Supported forms and Variant B status: docs/tools-detailed.md#fcs_make_internal_visible."
+                        "Preview removing `private` from a declaration selected by line (0-based); `character` is required for compatibility but ignored. Returns `{ status, edits, appliedPreview, originalLineText }` without writing the file. Returns `{ status: 'no_action', reason }` on no symbol or no recognized modifier. Supported forms and Variant B status: docs/tools-detailed.md#fcs_make_internal_visible."
                         (fun args (ct: CancellationToken) ->
                             let args =
                                 { args with projectPath = args.projectPath |> Option.orElse bridge.CurrentProjectPath }

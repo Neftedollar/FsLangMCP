@@ -276,7 +276,8 @@ type FindToolArgs =
       queries: string list option
       /// Inventory without snippets. Also supported with a single query. No inventory cursors.
       countsOnly: bool option
-      /// auto (default), symbol, members, field, definition, position. Inventory: symbol/definition only.
+      /// auto (default), symbol (definitions and references), members, field, definition, position.
+      /// Inventory: symbol/definition only.
       kind: string option
       /// auto/file/project/workspace. Narrow to one .fsproj with scope=project + projectPath.
       scope: string option
