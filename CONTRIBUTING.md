@@ -25,6 +25,37 @@ just check     # build + test
 just analyze   # run F# analyzers (Ionide.Analyzers, G-Research.FSharp.Analyzers)
 ```
 
+## Try a built server over stdio
+
+From the repository root, after building, run one tool in a fresh process:
+
+```bash
+python3 scripts/dogfood.py fslangmcp_version
+python3 scripts/dogfood.py find '{"query":"FcsBridge","kind":"symbol","maxResults":3}' --project FsLangMcp.fsproj
+python3 scripts/dogfood.py check '{"scope":"project","severity":"all"}' --project FsLangMcp.fsproj
+```
+
+The script uses the Python standard library and a local DLL: `--server` overrides
+`FSLANGMCP_SERVER_DLL`, then the repository's Release and Debug builds are tried
+in that order. No install or account is needed. Use trusted projects only:
+the server evaluates MSBuild and tools run normally, not in a sandbox.
+
+`--project` accepts a project, solution or directory. It runs `set_project` in
+the same session before the tool (only once if the tool is `set_project`).
+Use absolute paths in JSON. Omit `--project` when supplying a tool's own
+`projectPath` or when testing without selection. When selecting a project,
+the server starts in that directory; otherwise it starts in the caller's directory.
+
+Stdout is the decoded tool payload, or the selection error if setup failed.
+Non-JSON tool text is wrapped as `{"raw":"..."}`; local errors go to stderr.
+Usage, setup, transport, shutdown and MCP tool errors exit nonzero, as do `invalid_*`,
+`infrastructure_error`, `not_ready`, `context_mismatch`, `error` and `failed` statuses.
+If shutdown fails after a response, stdout still contains the payload. A successful
+call does not promise a clean check or complete search: inspect `verdict`,
+`resultSetComplete` and `nextCursor`. The command returns one page and exits;
+for a warm session or cursor traversal, use `scripts.dogfood.connection` as
+in `scripts/release_baselines.py`.
+
 ## Documentation site
 
 The [public site](https://neftedollar.com/FsLangMCP/) uses [Nacara](https://github.com/MangelMaxime/Nacara). Its F# project and configuration live in `docs/`; the published output is generated and must not be committed.

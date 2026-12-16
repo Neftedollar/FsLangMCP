@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.tests.test_sdk_pin_preflight_e2e import GLOBAL_JSON, StdioClient, locate_server_dll
+from scripts.dogfood import StdioClient, locate_server_dll
+from scripts.tests.test_sdk_pin_preflight_e2e import GLOBAL_JSON
 
 
 @unittest.skipUnless(shutil.which("dotnet"), "dotnet is not on PATH")
