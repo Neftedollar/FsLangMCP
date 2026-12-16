@@ -82,6 +82,11 @@ body {
     font-weight: 600;
 }
 
+/* Long tool names, field paths and diagnostic headings can outgrow a column. */
+.nacara-content, .nacara-toc {
+    overflow-wrap: anywhere;
+}
+
 /* The default wide-screen layout rule is more general but appears later in the
    theme stylesheet. Keep splash pages on their intended single wide column. */
 .nacara-layout.nacara-layout--splash {
