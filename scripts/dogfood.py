@@ -191,7 +191,12 @@ def connection(server: Path, directory: Path, *, client_name: str = "dogfood"):
         client.notify("notifications/initialized", {})
         yield client, version
     finally:
-        client.close()
+        exit_code = client.close()
+    # Only check after a normal return: a failed handshake or RPC takes precedence.
+    if exit_code is None:
+        raise ChildProcessError("server killed after shutdown timeout")
+    if exit_code != 0:
+        raise ChildProcessError(f"server exited with code {exit_code}")
 
 
 def invoke(client, tool: str, arguments: dict, project: Path | None):
@@ -206,7 +211,7 @@ def invoke(client, tool: str, arguments: dict, project: Path | None):
         failed = failed or status != "ok"
     elif isinstance(status, str):
         failed = failed or status.startswith("invalid_") or status in {
-            "infrastructure_error", "not_ready", "error", "failed",
+            "infrastructure_error", "not_ready", "context_mismatch", "error", "failed",
         }
     return payload, failed
 
@@ -249,7 +254,8 @@ def main(argv=None) -> int:
         directory = Path.cwd() if project is None else (project if project.is_dir() else project.parent)
         with connection(server, directory) as (client, _):
             result, failed = invoke(client, options.tool, options.arguments, project)
-        print(json.dumps(result, allow_nan=False))
+            # Keep a valid tool response available even if shutdown then fails.
+            print(json.dumps(result, allow_nan=False))
         return int(failed)
     except queue.Empty:
         print("Timed out waiting for the MCP server", file=sys.stderr)

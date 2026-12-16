@@ -48,8 +48,9 @@ the server starts in that directory; otherwise it starts in the caller's directo
 
 Stdout is the decoded tool payload, or the selection error if setup failed.
 Non-JSON tool text is wrapped as `{"raw":"..."}`; local errors go to stderr.
-Usage, setup, transport and MCP tool errors exit nonzero, as do `invalid_*`,
-`infrastructure_error`, `not_ready`, `error` and `failed` statuses. A successful
+Usage, setup, transport, shutdown and MCP tool errors exit nonzero, as do `invalid_*`,
+`infrastructure_error`, `not_ready`, `context_mismatch`, `error` and `failed` statuses.
+If shutdown fails after a response, stdout still contains the payload. A successful
 call does not promise a clean check or complete search: inspect `verdict`,
 `resultSetComplete` and `nextCursor`. The command returns one page and exits;
 for a warm session or cursor traversal, use `scripts.dogfood.connection` as

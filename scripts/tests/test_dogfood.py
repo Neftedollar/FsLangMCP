@@ -18,6 +18,7 @@ from scripts import dogfood
 class DogfoodTests(unittest.TestCase):
     def test_one_session_selects_project_before_one_call(self):
         client = Mock()
+        client.close.return_value = 0
         client.request.return_value = {"result": {"serverInfo": {"version": "1"}}}
         client.call_tool.side_effect = [
             ({"status": "ok"}, False),
@@ -50,11 +51,39 @@ class DogfoodTests(unittest.TestCase):
         dogfood.invoke(client, args.tool, args.arguments, args.project)
         client.call_tool.assert_called_once_with("set_project", {"projectPath": str(Path.cwd().resolve())})
 
-    def test_direct_selection_refusal_and_invalid_coordinates_fail(self):
+    def test_refused_requests_fail(self):
         client = Mock()
-        for name, status in (("set_project", "restart_required"), ("fcs_symbol_at_word", "invalid_line")):
+        for name, status in (("set_project", "restart_required"), ("fcs_symbol_at_word", "invalid_line"),
+                             ("fcs_rename_preview", "context_mismatch")):
             client.call_tool.return_value = {"status": status}, False
             self.assertEqual(({"status": status}, True), dogfood.invoke(client, name, {}, None))
+
+    def test_diagnostics_are_not_transport_failures(self):
+        client = Mock()
+        for verdict in ("errors", "unknown"):
+            reply = {"verdict": verdict}
+            client.call_tool.return_value = reply, False
+            self.assertEqual((reply, False), dogfood.invoke(client, "check", {}, None))
+
+    def test_failed_or_forced_shutdown_preserves_payload_but_exits_nonzero(self):
+        for code in (17, None):
+            client = Mock()
+            client.request.return_value = {"result": {"serverInfo": {"version": "1"}}}
+            client.call_tool.return_value = {"status": "ok"}, False
+            client.close.return_value = code
+            with self.subTest(code=code), patch.object(dogfood, "StdioClient", return_value=client), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(1, dogfood.main(["find", "--server", __file__]))
+                self.assertEqual({"status": "ok"}, json.loads(out.getvalue()))
+                self.assertIn("17" if code else "timeout", err.getvalue())
+                client.close.assert_called_once()
+
+    def test_sdk_pin_test_is_still_directly_runnable(self):
+        script = Path(__file__).with_name("test_sdk_pin_preflight_e2e.py").resolve()
+        with tempfile.TemporaryDirectory() as root:
+            result = subprocess.run([sys.executable, "-I", "-B", str(script), "--help"],
+                                    cwd=root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_invalid_input_never_starts_server(self):
         with patch.object(dogfood, "StdioClient") as factory, contextlib.redirect_stderr(io.StringIO()):
@@ -70,6 +99,7 @@ class DogfoodTests(unittest.TestCase):
 
     def test_structured_failure_and_raw_mcp_errors_exit_nonzero(self):
         client = Mock()
+        client.close.return_value = 0
         client.request.return_value = {"result": {"serverInfo": {"version": "1"}}}
         for payload, is_error in (({"status": "invalid_args"}, False), ({"raw": "bad input"}, True)):
             client.call_tool.return_value = payload, is_error
@@ -79,6 +109,7 @@ class DogfoodTests(unittest.TestCase):
 
     def test_failed_handshake_closes_child(self):
         client = Mock()
+        client.close.return_value = 17
         client.request.return_value = {"error": {"message": "unsupported"}}
         with patch.object(dogfood, "StdioClient", return_value=client), self.assertRaises(KeyError):
             with dogfood.connection(Path("a.dll"), Path.cwd()):
