@@ -11,6 +11,10 @@ FsLangMCP is an MCP stdio server that gives AI coding agents real F# compiler se
 
 ## Install
 
+Install [FsLangMCP from NuGet](https://www.nuget.org/packages/FsLangMcp/) as a global tool.
+Before running bootstrap, review [the pinned dependencies](https://github.com/Neftedollar/FsLangMCP#dependency-security-and-updates):
+this step can downgrade existing global tools.
+
 ```bash
 dotnet tool install -g FsLangMcp
 fslangmcp --bootstrap-tools
@@ -21,6 +25,9 @@ Bootstrap reads the exact FSAC, Fantomas, and ProjInfo pins embedded in the
 installed FsLangMCP release, installs or downgrades to them, and creates the
 Fantomas command alias required by FSAC. It never selects an unreviewed latest
 version.
+
+Already installed? Check the [latest release](https://github.com/Neftedollar/FsLangMCP/releases/latest),
+run `dotnet tool update -g FsLangMcp`, then rerun bootstrap and restart your MCP client.
 
 ## Configure your MCP client
 
