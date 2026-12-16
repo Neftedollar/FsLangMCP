@@ -7,6 +7,15 @@ prerelease. A missing or unrun check is **unverified**; a check with a wrong
 result or a missed limit is **failed**. A pass applies only to the artifact,
 environment, and assertions that were exercised.
 
+## 1.0.2 patch
+
+[Site and package metadata](https://github.com/Neftedollar/FsLangMCP/pull/384)
+are the only changes since 1.0.1 apart from the version and release documentation.
+The package project URL points to the [site](https://neftedollar.com/FsLangMCP/);
+the repository URL still points to GitHub. The packaged README is
+[NUGET.md](../NUGET.md). There are no new server capabilities or changes to
+the [known limitations](#release-decision).
+
 ## 1.0.1 patch
 
 The [server changes](https://github.com/Neftedollar/FsLangMCP/pull/381) passed
