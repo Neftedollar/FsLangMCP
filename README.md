@@ -1,6 +1,6 @@
 # FsLangMCP — semantic F# for your AI coding agent
 
-**Stop your agent grepping F#.** Give it the real compiler: cross-project `find`, a trustworthy `check` verdict, types, rename, dead-code — over MCP.
+**Give your agent the F# compiler.** Trace a symbol across projects, type-check an edit, or preview a rename before touching a file. FsLangMCP brings F# compiler semantics to Claude Code, Codex, Cursor, GitHub Copilot and other MCP clients.
 
 [![CI](https://github.com/Neftedollar/FsLangMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/Neftedollar/FsLangMCP/actions/workflows/ci.yml)
 [![NuGet](https://img.shields.io/nuget/v/FsLangMcp.svg)](https://www.nuget.org/packages/FsLangMcp/)
@@ -8,38 +8,35 @@
 [![Target](https://img.shields.io/badge/target-net10.0-blue.svg)](https://dotnet.microsoft.com/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-[Documentation](https://neftedollar.com/FsLangMCP/) · [Getting started](https://neftedollar.com/FsLangMCP/guide/getting-started/) · [Tools reference](https://neftedollar.com/FsLangMCP/tools/reference/)
+[Project site](https://neftedollar.com/FsLangMCP/) · [Get started](https://neftedollar.com/FsLangMCP/guide/getting-started/) · [Connect your MCP client](https://neftedollar.com/FsLangMCP/guide/configuration/) · [Explore the tools](https://neftedollar.com/FsLangMCP/tools/reference/) · [What's new](https://neftedollar.com/FsLangMCP/changelog/releases/)
 
 <p align="center">
   <img src="docs/static/agent-session.gif" width="840"
        alt="An AI agent answering 'where is Order used, and does it compile?' against examples/quickstart: set_project, then check returns clean, then find resolves 17 cross-project Order sites including 9 in App that grep-on-Domain missed. Real MCP calls, no grep." />
 </p>
-<p align="center"><sub>An agent working a real task against <a href="examples/quickstart"><code>examples/quickstart</code></a> — <code>set_project</code> → <code>check</code> (clean) → <code>find</code> (17 cross-project sites). Real <a href="docs/tools-reference.md">MCP calls</a>, no grep.</sub></p>
+<p align="center"><sub>An agent working a real task against <a href="examples/quickstart"><code>examples/quickstart</code></a> — <code>set_project</code> → <code>check</code> (clean) → <code>find</code> (17 cross-project sites). Real <a href="https://neftedollar.com/FsLangMCP/tools/reference/">MCP calls</a>, no grep.</sub></p>
 
 ## Why
 
 Text search misses the semantics F# depends on — partial application, aliased `open`s, shadowed bindings, cross-project uses, record-field set-sites, CE custom-operations — and over-matches comments and strings. FsLangMCP resolves symbols via the real compiler (FCS in-process + FSAC LSP), so your agent gets trustworthy answers instead of grep noise.
 
-In a live-execution A/B, shaping the tool surface to agent intent **cut agents' rg/grep-fallback from 56% → 28%** and steps-to-completion from 10.4 → 5.8 (success rate 89% → 100%). Full story: [`docs/why-agents-grep-fsharp.md`](docs/why-agents-grep-fsharp.md).
+In a small A/B test on our own codebase, agents fell back to text search **28% of the time instead of 56%** after we reorganized the tools around common tasks. This compared two earlier tool sets, not the current release. [See the experiment and its limits](https://neftedollar.com/FsLangMCP/concepts/why-semantic-fsharp/#what-we-measured-and-how-honestly).
 
 ## Quickstart
 
-**Prerequisites:** .NET SDK 10+ on PATH.
+**Prerequisites:** [.NET SDK 10 or later](https://dotnet.microsoft.com/download/dotnet) on PATH. Install FsLangMCP as a .NET global tool.
+
+Review [dependency security and updates](#dependency-security-and-updates) before
+bootstrapping. Bootstrap reads the manifest embedded in the installed release,
+installs or downgrades the global FSAC, ProjInfo, and Fantomas tools to the pinned
+versions, and creates the `dotnet-fantomas` command alias required by FSAC formatting.
 
 ```bash
 dotnet tool install -g FsLangMcp
 fslangmcp --bootstrap-tools
 ```
 
-Bootstrap reads the manifest embedded in the installed FsLangMCP binary and
-installs (or downgrades) FSAC, ProjInfo, and Fantomas to the exact reviewed
-versions for that release. It also creates the `dotnet-fantomas` command alias
-required by FSAC formatting.
-
-Review [dependency security and updates](#dependency-security-and-updates) before
-using the server.
-
-Add to your MCP client config:
+If your client uses `mcpServers` JSON, add:
 
 ```json
 {
@@ -49,17 +46,19 @@ Add to your MCP client config:
 }
 ```
 
-Then call `set_project` with your `.fsproj` or `.sln` path, and start with `find` or `check`.
+For client-specific setup, see [Claude Code](https://neftedollar.com/FsLangMCP/guide/configuration/#claude-code), [Codex](https://neftedollar.com/FsLangMCP/guide/configuration/#codex-openai), [Cursor](https://neftedollar.com/FsLangMCP/guide/configuration/#cursor), or [VS Code with GitHub Copilot](https://neftedollar.com/FsLangMCP/guide/configuration/#vs-code-with-github-copilot).
 
-Full setup: [`docs/getting-started.md`](docs/getting-started.md) · Per-client configs: [`docs/configuration.md`](docs/configuration.md) · Runnable examples: [`examples/`](examples/).
+Call `set_project` with your `.fsproj`, `.sln`, or `.slnx` path, then use `find` to trace a symbol or `check` to type-check.
+
+[Follow the quickstart](https://neftedollar.com/FsLangMCP/guide/getting-started/) · [Try the runnable examples](examples/) · [Troubleshoot setup](https://neftedollar.com/FsLangMCP/guide/troubleshooting/) · [Teach your agent when to use these tools](AGENT_INTEGRATION.md)
 
 ## Changelog
 
-[CHANGELOG.md](CHANGELOG.md)
+[Release notes](https://neftedollar.com/FsLangMCP/changelog/releases/) · [GitHub releases](https://github.com/Neftedollar/FsLangMCP/releases) · [Changelog source](CHANGELOG.md)
 
 ## What You Get
 
-35 tools in 8 groups. Full reference: [`docs/tools-reference.md`](docs/tools-reference.md).
+35 tools in 8 groups. [Full tools reference](https://neftedollar.com/FsLangMCP/tools/reference/).
 
 ### Headline tools
 
@@ -82,7 +81,7 @@ project-health XML/package heuristic: `isTestProject=true` means recognized test
 `false` means unmarked project, and a missing project reports `null`. These groups are not proof of
 test or production execution. An incomplete count is a lower bound; narrow the project, split the
 query batch, or retry with a larger `timeoutMs` before treating zero as absence. See the
-[`find` guide](docs/tools-detailed.md#count-only-inventory) for the full contract.
+[`find` guide](https://neftedollar.com/FsLangMCP/tools/details/#count-only-inventory) for the full contract.
 
 `check` is the fast semantic edit loop, not the final Release gate. A `clean` verdict covers the
 compiler options in its current FCS/check profile; configuration-specific diagnostics such as
@@ -210,7 +209,7 @@ Command-line args:
 - `--project <path>` / `-p <path>` — pre-load a project on startup
 - `--fsac-command <cmd>` — override the `fsautocomplete` executable
 - `--fsac-args "<args>"` — pass extra args to FSAC
-- `--bootstrap-tools` — install/update the exact supported global runtime-tool versions
+- `--bootstrap-tools` — install or downgrade global runtime tools to the versions pinned by this release
 - `--version` — print the packaged FsLangMCP version and exit
 
 Environment fallbacks: `FSAC_COMMAND`, `FSAC_ARGS`, `FSA_PROJECT_PATH`.
@@ -361,7 +360,7 @@ dotnet tool restore
 - For source queries, use the project that actually lists the file, including linked sources or project-listed files whose unsaved text you supply. An unrelated project does not make a file reachable. Use standalone script checking for `.fsx` files outside a project; it does not sweep the solution.
 - If `fcs_rename_preview` reports `file_not_found`, correct the path or send the unsaved buffer in `text`. Version 0.21.0 reported this case as `disconnected` even when FSAC was healthy.
 - `project_health` can summarize solution members; for an ambiguous directory, choose an explicit `.fsproj`, `.sln` or `.slnx`.
-- `dotnet tool update -g FsLangMcp` does not affect an already-running server process — it's long-lived once your MCP client spawns it. Call `fslangmcp_version` to confirm which version is actually running rather than assuming the on-disk one; version-sensitive testing needs a fresh MCP connection. See [`docs/troubleshooting.md`](docs/troubleshooting.md#version-skew-tools-behave-differently-than-expected).
+- `dotnet tool update -g FsLangMcp` does not affect an already-running server process — it's long-lived once your MCP client spawns it. Call `fslangmcp_version` to confirm which version is actually running rather than assuming the on-disk one; version-sensitive testing needs a fresh MCP connection. See [Troubleshooting version skew](https://neftedollar.com/FsLangMCP/guide/troubleshooting/#version-skew-tools-behave-differently-than-expected).
 
 ## About Tool Dependencies
 

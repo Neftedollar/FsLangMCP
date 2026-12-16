@@ -19,6 +19,8 @@ NuGet: https://www.nuget.org/packages/FsLangMcp/
 - Detailed tool mechanics: https://neftedollar.com/FsLangMCP/tools/details/
 - Why semantic F# matters: https://neftedollar.com/FsLangMCP/concepts/why-semantic-fsharp/
 - Release notes: https://neftedollar.com/FsLangMCP/changelog/releases/
+- Runnable example: https://github.com/Neftedollar/FsLangMCP/tree/main/examples
+- Agent instructions: https://github.com/Neftedollar/FsLangMCP/blob/main/AGENT_INTEGRATION.md
 - Full LLM context: https://neftedollar.com/FsLangMCP/llms-full.txt
 
 ## Core workflow

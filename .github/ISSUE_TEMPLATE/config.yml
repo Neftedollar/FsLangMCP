@@ -1,8 +1,11 @@
 blank_issues_enabled: true
 contact_links:
   - name: 📖 Documentation
-    url: https://github.com/Neftedollar/FsLangMCP/tree/main/docs
+    url: https://neftedollar.com/FsLangMCP/
     about: Getting started, per-client configuration, the full tool reference, and troubleshooting.
+  - name: 🛠 Troubleshooting
+    url: https://neftedollar.com/FsLangMCP/guide/troubleshooting/
+    about: Check common installation, tool version and project loading problems before filing a bug.
   - name: 🚀 Quickstart example
     url: https://github.com/Neftedollar/FsLangMCP/tree/main/examples
     about: A runnable 2-project F# solution — go from install to a cross-project `find` in ~3 minutes.

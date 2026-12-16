@@ -9,15 +9,15 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>fslangmcp</ToolCommandName>
     <PackageOutputPath>./nupkg</PackageOutputPath>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
-    <Description>An F#-native MCP server for AI coding agents. Combines fsautocomplete and FSharp.Compiler.Service into one stdio process exposing a focused, intent-shaped tool surface led by `find` and `check` — paginated responses, structured error envelopes, snippet validation, and record-field audits that catch construction sites missed by textual search.</Description>
+    <PackageReadmeFile>NUGET.md</PackageReadmeFile>
+    <Description>Give your AI coding agent the F# compiler. FsLangMCP is a .NET tool and MCP server for cross-project symbol search, fresh type checks, and rename previews. Find real references instead of text matches and see what a change touches before editing.</Description>
     <Authors>Roman Melnikov</Authors>
     <PackageTags>fsharp;mcp;lsp;fsautocomplete;fcs;ai;agent;ionide;compiler-service;claude-code</PackageTags>
     <RepositoryUrl>https://github.com/Neftedollar/FsLangMCP</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageProjectUrl>https://github.com/Neftedollar/FsLangMCP</PackageProjectUrl>
+    <PackageProjectUrl>https://neftedollar.com/FsLangMCP/</PackageProjectUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageReleaseNotes>See CHANGELOG.md at https://github.com/Neftedollar/FsLangMCP/blob/main/CHANGELOG.md for full release history.</PackageReleaseNotes>
+    <PackageReleaseNotes>https://neftedollar.com/FsLangMCP/changelog/releases/</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup>
@@ -50,7 +50,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="NUGET.md" Pack="true" PackagePath="\" />
     <None Include="LICENSE" Pack="true" PackagePath="\" />
     <EmbeddedResource Include="dotnet-tools.json" LogicalName="FsLangMcp.dotnet-tools.json" />
   </ItemGroup>

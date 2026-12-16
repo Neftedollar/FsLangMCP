@@ -1,5 +1,7 @@
 # FsLangMCP — Quickstart Example
 
+[Project site](https://neftedollar.com/FsLangMCP/) · [Installation](https://neftedollar.com/FsLangMCP/guide/getting-started/) · [Client setup](https://neftedollar.com/FsLangMCP/guide/configuration/) · [Tool reference](https://neftedollar.com/FsLangMCP/tools/reference/)
+
 This folder contains a minimal two-project F# solution designed to let you verify
 FsLangMCP works end-to-end in under three minutes. It demonstrates the two headline
 tools — `find` (cross-project semantic search) and `check` (compile verdict) — on a
