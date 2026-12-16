@@ -6,6 +6,12 @@ A living document. **Not a delivery contract** — priorities shift with real us
 
 Version 1.0 stabilizes the **35 MCP tools** from [0.21.0](https://github.com/Neftedollar/FsLangMCP/releases/tag/v0.21.0). New modes are deferred to 1.x. Incompatible changes to documented inputs or results require a major version; consumers should tolerate new optional fields.
 
+The [1.0.1 patch](release-evidence.md#101-patch) restores search coverage on large
+project graphs and corrects constructor references. It adds no tools or input fields.
+
+The [1.0.2 patch](release-evidence.md#102-patch) updates the project site and
+NuGet listing without changing the server or its tool contract.
+
 ## 1.0 exit criteria
 
 The maintainer accepted four [known limitations](release-evidence.md#release-decision) for 1.0.0: the cold-search target, the original Claude Code replay, independent user evidence and one unexplained parallel test failure. The [release evidence matrix](release-evidence.md#release-gates) retains those checks for follow-up. Package, CI and live platform checks still apply.
@@ -16,7 +22,7 @@ This inventory classifies the 21 issues open during the December 15, 2026 audit,
 
 | Disposition | Issues and boundary |
 | --- | --- |
-| Reliability, in scope | [#199](https://github.com/Neftedollar/FsLangMCP/issues/199): the cursor-expiry and linked-source guards have targeted coverage; the original CI causes are not established. [#271](https://github.com/Neftedollar/FsLangMCP/issues/271): restore `macos-latest` when the Fantomas daemon issue allows; the current `macos-15` leg is not proof for that image. |
+| Reliability, in scope | [#199](https://github.com/Neftedollar/FsLangMCP/issues/199): the cursor-expiry and linked-source guards have targeted coverage; the original CI causes are not established. [#271](https://github.com/Neftedollar/FsLangMCP/issues/271#issuecomment-7736522592): after 1.0.0, two hosted Arm64 runs passed on image `20261207.0551.1` and [#378](https://github.com/Neftedollar/FsLangMCP/pull/378) restored `macos-latest`. |
 | Contract expansion, deferred to 1.x | [#154](https://github.com/Neftedollar/FsLangMCP/issues/154) CLR exports (current `fcs_public_api` is F# declarations), and [#155](https://github.com/Neftedollar/FsLangMCP/issues/155) Release/`--warnaserror` profile (use a real Release build now). [#156](https://github.com/Neftedollar/FsLangMCP/issues/156): `fcs_dead_code` already unions static references across swept solution members; a single-project sweep cannot see downstream uses, and the tool does not classify test-only use or prove non-use. [#228](https://github.com/Neftedollar/FsLangMCP/issues/228) CLR-oriented type names is separate from [#232](https://github.com/Neftedollar/FsLangMCP/pull/232)'s overload metadata correction. |
 | Additional capabilities, outside the freeze | [#231](https://github.com/Neftedollar/FsLangMCP/issues/231) SDK override, [#226](https://github.com/Neftedollar/FsLangMCP/issues/226) referenced source/decompilation, [#208](https://github.com/Neftedollar/FsLangMCP/issues/208) snippet execution, [#198](https://github.com/Neftedollar/FsLangMCP/issues/198) repo-wide multi-solution search, [#197](https://github.com/Neftedollar/FsLangMCP/issues/197) inferred signatures/compiled arity, [#195](https://github.com/Neftedollar/FsLangMCP/issues/195) CLR dumps, [#158](https://github.com/Neftedollar/FsLangMCP/issues/158) extract-member impact, [#157](https://github.com/Neftedollar/FsLangMCP/issues/157) field projection, [#153](https://github.com/Neftedollar/FsLangMCP/issues/153) module inventory, [#76](https://github.com/Neftedollar/FsLangMCP/issues/76) debugger, [#73](https://github.com/Neftedollar/FsLangMCP/issues/73) tree-sitter, [#63](https://github.com/Neftedollar/FsLangMCP/issues/63) general workspace edit handling, and [#55](https://github.com/Neftedollar/FsLangMCP/issues/55) project file operations. |
 | Supporting work | [#213](https://github.com/Neftedollar/FsLangMCP/issues/213) dogfood harness and [#144](https://github.com/Neftedollar/FsLangMCP/issues/144) growth. Neither counts as a third-party stability report. |

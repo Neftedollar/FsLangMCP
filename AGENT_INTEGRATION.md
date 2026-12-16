@@ -1,5 +1,7 @@
 # Agent Integration Guide
 
+New to [FsLangMCP](https://neftedollar.com/FsLangMCP/)? [Install the server](https://neftedollar.com/FsLangMCP/guide/getting-started/) and [configure your client](https://neftedollar.com/FsLangMCP/guide/configuration/) before adding these instructions. The [tool reference](https://neftedollar.com/FsLangMCP/tools/reference/) lists the arguments for each call.
+
 This guide recommends how to use FsLangMCP's 35-tool surface when delegating F# work to AI coding agents. The patterns grew out of multi-agent runs; they do not establish compatibility with every client or version.
 
 ## Why this guide exists

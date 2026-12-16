@@ -58,7 +58,9 @@ in `scripts/release_baselines.py`.
 
 ## Documentation site
 
-The public documentation is a [Nacara](https://github.com/MangelMaxime/Nacara) site. Its F# project and configuration live in `docs/`; the published output is generated and must not be committed.
+The [public site](https://neftedollar.com/FsLangMCP/) uses [Nacara](https://github.com/MangelMaxime/Nacara). Its F# project and configuration live in `docs/`; the published output is generated and must not be committed.
+
+`README.md` is the repository overview. [NUGET.md](NUGET.md) is the package page: keep its links absolute so they work on [NuGet](https://www.nuget.org/packages/FsLangMcp/).
 
 ```bash
 # Validate every page, route, anchor, and generated asset without writing output

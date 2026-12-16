@@ -7,8 +7,10 @@ the A/B numbers below.
 
 Canonical links to use in every post:
 
+- Site: https://neftedollar.com/FsLangMCP/
+- Install and connect: https://neftedollar.com/FsLangMCP/guide/getting-started/
 - Repo: https://github.com/Neftedollar/FsLangMCP
-- Narrative ("Why your AI agent shouldn't grep F#"): https://github.com/Neftedollar/FsLangMCP/blob/main/docs/why-agents-grep-fsharp.md
+- Narrative ("Why your AI agent shouldn't grep F#"): https://neftedollar.com/FsLangMCP/concepts/why-semantic-fsharp/
 - Runnable example: https://github.com/Neftedollar/FsLangMCP/tree/main/examples
 - NuGet: https://www.nuget.org/packages/FsLangMcp/
 
@@ -51,12 +53,13 @@ surface to agent intent cut grep-fallback 56% → 28% and steps-to-completion
 benchmark — I'm reporting what I saw measuring myself, not claiming it's proven
 for everyone.
 
-It's early-stage (genuinely — handful of stars), MIT, .NET 10, on NuGet as
+It's now on the stable 1.x line, MIT, .NET 10, on NuGet as
 `FsLangMcp`. I'd love feedback from people who'd actually use this, especially on
 where `find`/`check` give wrong or surprising results on your projects.
 
+- Site and setup: https://neftedollar.com/FsLangMCP/
 - Repo: https://github.com/Neftedollar/FsLangMCP
-- The longer "why grep fails on F#" writeup: https://github.com/Neftedollar/FsLangMCP/blob/main/docs/why-agents-grep-fsharp.md
+- The longer "why grep fails on F#" writeup: https://neftedollar.com/FsLangMCP/concepts/why-semantic-fsharp/
 - Runnable 3-minute example: https://github.com/Neftedollar/FsLangMCP/tree/main/examples
 
 (Author here — happy to answer anything in the comments.)
@@ -105,11 +108,11 @@ dead-code, explain-diagnostic, ...) up to 35. The principle is shape tools to
 agent *intent*, not minimize count — adding intent-shaped tools is fine; adding
 API-shaped tools is what hurts.
 
-Early-stage, MIT, .NET 10, `dotnet tool install -g FsLangMcp`. Repo and a longer
-writeup:
+Stable 1.x, MIT, .NET 10. Setup, source and a longer writeup:
 
+- https://neftedollar.com/FsLangMCP/
 - https://github.com/Neftedollar/FsLangMCP
-- https://github.com/Neftedollar/FsLangMCP/blob/main/docs/why-agents-grep-fsharp.md
+- https://neftedollar.com/FsLangMCP/concepts/why-semantic-fsharp/
 
 Feedback very welcome — especially cases where `find`/`check` give wrong answers
 on real codebases.
@@ -131,10 +134,11 @@ on real codebases.
 >
 > Dogfooded it on its own repo; a live-execution A/B cut agent grep-fallback
 > 56% → 28% (modest-N on my own usage — reporting what I measured, not a universal
-> benchmark). Early-stage, MIT, .NET 10, `dotnet tool install -g FsLangMcp`.
+> benchmark). Stable 1.x, MIT, .NET 10.
 >
+> Site and setup: https://neftedollar.com/FsLangMCP/
 > Repo: https://github.com/Neftedollar/FsLangMCP
-> Why grep fails on F#: https://github.com/Neftedollar/FsLangMCP/blob/main/docs/why-agents-grep-fsharp.md
+> Why grep fails on F#: https://neftedollar.com/FsLangMCP/concepts/why-semantic-fsharp/
 > 3-min runnable example: https://github.com/Neftedollar/FsLangMCP/tree/main/examples
 >
 > (I'm the author — would genuinely value feedback on where it gives wrong answers.)
@@ -156,7 +160,7 @@ on real codebases.
 - **Hold the line on the numbers.** Only the A/B figures (56% → 28%,
   10.4 → 5.8 steps, 89% → 100% success), always with the modest-N / own-usage
   caveat attached. No invented metrics, no "10x," no benchmarks we didn't run.
-- **Stay humble about stage.** It's early and small. Say so. Under-promising and
+- **Stay humble about adoption.** A stable release isn't evidence of wide adoption. Under-promising and
   inviting "tell me where it's wrong" beats overclaiming and getting corrected.
 - **Match each community's norms.** r/fsharp and the F# Slack are practitioner
   spaces — be specific and technical. HN rewards the generalizable lesson (the

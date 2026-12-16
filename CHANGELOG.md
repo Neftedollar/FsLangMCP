@@ -8,6 +8,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-16
+
+### Documentation
+
+- [Explore FsLangMCP](https://neftedollar.com/FsLangMCP/) with examples of cross-project
+  search, type checking and rename previews. The NuGet package now links to the site
+  and includes a dedicated setup guide.
+- Jump straight to [client configuration](https://neftedollar.com/FsLangMCP/guide/configuration/)
+  from the updated README. No server behavior or tool schemas changed.
+
+## [1.0.1] - 2026-12-15
+
+### Fixed
+
+- Large solution searches keep the full compiler graph without transporting unused
+  MSBuild inventories from referenced projects. A genuine helper size limit now
+  reports a specific error instead of silently losing project settings (#379).
+- `find` counts one identifier where generic type and constructor references overlap,
+  including `inherit ResizeArray<int>()`. Exact type-name queries also find
+  calls without `new` and constructor delegation. Symbol identities remain distinct (#380, #100).
+- Clarified that `fcs_project_outline` filters entry names and signatures, not file paths (#100).
+
+### Tests and CI
+
+- Restore the `macos-latest` compatibility job after two independent hosted passes (#271).
+- Field-search regressions now distinguish incomplete responses from incorrect coordinates
+  and capture the response when either assertion fails (#199).
+
 ## [1.0.0] - 2026-12-15
 
 The first stable release keeps the 35 tools and input shapes from 0.21.0.
@@ -1381,7 +1409,8 @@ Three LSP-readiness issues closed (#102, #103, #104); all response shapes additi
   above), so it has no link definition either — 0.15.0 compares from the
   last version that actually was tagged, 0.13.2.
 -->
-[Unreleased]: https://github.com/Neftedollar/FsLangMCP/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Neftedollar/FsLangMCP/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/Neftedollar/FsLangMCP/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.21.0...v1.0.0
 [0.21.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/Neftedollar/FsLangMCP/compare/v0.19.0...v0.20.0

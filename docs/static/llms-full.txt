@@ -71,6 +71,8 @@ dotnet build -c Release --warnaserror
 - Detailed tool mechanics: https://neftedollar.com/FsLangMCP/tools/details/
 - Why semantic F# matters: https://neftedollar.com/FsLangMCP/concepts/why-semantic-fsharp/
 - Release notes: https://neftedollar.com/FsLangMCP/changelog/releases/
+- Runnable example: https://github.com/Neftedollar/FsLangMCP/tree/main/examples
+- Latest stable release: https://github.com/Neftedollar/FsLangMCP/releases/latest
 
 ## Agent integration
 

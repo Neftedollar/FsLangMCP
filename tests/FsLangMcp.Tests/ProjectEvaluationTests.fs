@@ -445,6 +445,63 @@ let ``the asset reader failure carries only a recovery hint across the helper bo
     }
 
 [<Fact>]
+let ``a large referenced MSBuild inventory does not crowd out the compiler graph`` () =
+    let root =
+        { emptyProject () with
+            AllProperties = Map.ofList [ "AssemblyName", Set.singleton "Example" ]
+            AllItems = Map.ofList [ "Compile", Set.singleton ("App.fs", Map.ofList [ "Link", "Linked.fs" ]) ] }
+
+    // The escaped value alone cannot fit the 16 Mi-character wire budget.
+    let oversized = String('\u0416', 3 * 1024 * 1024)
+    let reference =
+        { root with
+            ProjectFileName = Path.ChangeExtension(projectPath, "ref.fsproj")
+            SourceFiles = [ "Shared.fs" ]
+            OtherOptions = [ "--define:REFERENCED" ]
+            TargetPath = "Shared.dll"
+            ProjectSdkInfo =
+                { root.ProjectSdkInfo with
+                    MSBuildAllProjects = [ "Custom.props" ]
+                    ProjectAssetsFile = "obj/project.assets.json" }
+            AllProperties = Map.ofList [ "Unused", Set.singleton oversized ]
+            AllItems = Map.ofList [ "Content", Set.singleton ("File", Map.ofList [ "Extra", oversized ]) ] }
+
+    let rows = [| root; reference |]
+    Assert.ThrowsAny<InvalidOperationException>(fun () ->
+        ProjectEvaluation.encodeResponse projectPath rows |> ignore)
+    |> ignore
+
+    let actual =
+        rows
+        |> ProjectEvaluation.forTransport
+        |> ProjectEvaluation.encodeResponse projectPath
+        |> ProjectEvaluation.decodeResponse projectPath
+
+    let expected = [ root; { reference with AllProperties = Map.empty; AllItems = Map.empty } ]
+    Assert.True((expected = actual), "The root inventory, compiler or fingerprint inputs changed.")
+    Assert.False(rows[1].AllItems.IsEmpty)
+
+[<Fact>]
+let ``a real helper size failure gives safe project specific advice without raw output`` () : Task =
+    task {
+        let invoke marker =
+            let output =
+                { successfulOutput marker with
+                    ExitCode = 1
+                    StandardError = "private build output" }
+            ProjectEvaluation.loadProjectsWithRunner projectPath ignore (fun _ -> Task.FromResult(output))
+
+        let! error =
+            Assert.ThrowsAsync<ProjectEvaluation.ProjectOptionsSizeException>(fun () ->
+                invoke "project-options-response-too-large" :> Task)
+        Assert.Contains(projectPath, error.Message)
+        Assert.Contains("16 Mi-character", error.Message)
+        Assert.DoesNotContain("private build output", error.Message)
+        let! _ = Assert.ThrowsAsync<InvalidOperationException>(fun () -> invoke "other" :> Task)
+        return ()
+    }
+
+[<Fact>]
 let ``actual helper preserves FSharp and CLR references compile inputs and imported settings`` () : Task =
     task {
         let fixture = Directory.CreateTempSubdirectory("fslangmcp_evaluation_graph_")
@@ -497,6 +554,10 @@ let ``actual helper preserves FSharp and CLR references compile inputs and impor
             let! projects = ProjectEvaluation.loadProjectsAsync project ignore
             Assert.Equal(3, projects.Length)
             let rootProject = projects |> List.find (fun row -> row.ProjectFileName = project)
+            Assert.False(rootProject.AllItems.IsEmpty)
+            Assert.False(rootProject.AllProperties.IsEmpty)
+            for row in projects.Tail do
+                Assert.True(row.AllItems.IsEmpty && row.AllProperties.IsEmpty)
             let mapped = FCS.mapToFSharpProjectOptions rootProject projects
             Assert.Contains(Path.Combine(root, "App.fs"), mapped.SourceFiles)
             Assert.Contains("--define:HELPER_IMPORTED", mapped.OtherOptions)
@@ -522,6 +583,18 @@ let ``actual helper preserves FSharp and CLR references compile inputs and impor
             let! checkedProject = checker.ParseAndCheckProject(mapped) |> Async.StartAsTask
             let errors = checkedProject.Diagnostics |> Array.filter (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
             Assert.True(errors.Length = 0, String.Join("\n", errors |> Array.map _.Message))
+
+            // A large *root* inventory must still fail through the real child,
+            // rather than silently dropping properties or returning a partial graph.
+            File.WriteAllText(
+                Path.Combine(root, "Custom.props"),
+                """<Project><PropertyGroup><LargeRootValue>$([System.String]::Copy('Ж').PadRight(3145728, 'Ж'))</LargeRootValue></PropertyGroup></Project>"""
+            )
+            let! sizeError =
+                Assert.ThrowsAsync<ProjectEvaluation.ProjectOptionsSizeException>(fun () ->
+                    ProjectEvaluation.loadProjectsAsync project ignore :> Task)
+            Assert.Contains("16 Mi-character", sizeError.Message)
+            Assert.DoesNotContain("Ж", sizeError.Message)
         finally
             Directory.Delete(root, true)
     }

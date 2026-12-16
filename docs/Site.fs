@@ -15,6 +15,9 @@ let SiteOrigin = "https://neftedollar.com"
 [<Literal>]
 let SiteBaseUrl = "/FsLangMCP/"
 
+let private footerLink (label: string) destination =
+    Html.a [ prop.href destination; prop.text label ]
+
 let private metaProperty name content =
     Html.meta
         [
@@ -91,12 +94,12 @@ let theme =
     |> Theme.footer (
         Html.p
             [
-                Html.text "FsLangMCP is open source under MIT · "
-                Html.a
-                    [
-                        prop.href RepositoryUrl
-                        prop.text "Source on GitHub"
-                    ]
+                footerLink "FsLangMCP" SiteBaseUrl
+                footerLink "NuGet" "https://www.nuget.org/packages/FsLangMcp/"
+                footerLink "GitHub" RepositoryUrl
+                footerLink "MIT license" $"{RepositoryUrl}/blob/main/LICENSE"
+                footerLink "Discussions" $"{RepositoryUrl}/discussions"
+                footerLink "Report an issue" $"{RepositoryUrl}/issues/new/choose"
             ]
     )
 
@@ -150,7 +153,7 @@ let changelog =
 
 let site =
     Site.create "FsLangMCP"
-    |> Site.description "Semantic F# tools for AI coding agents, powered by the compiler rather than text search."
+    |> Site.description "An open-source MCP server for F# code navigation, type checks and rename previews in AI coding agents."
     |> Site.origin SiteOrigin
     |> Site.baseUrl SiteBaseUrl
     |> Site.output "output"

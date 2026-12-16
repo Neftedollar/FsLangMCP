@@ -3,6 +3,7 @@ module FsLangMcp.Tests.FindFieldResolutionTests
 open System
 open System.IO
 open System.Diagnostics
+open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading.Tasks
 open Xunit
@@ -209,6 +210,23 @@ let private actualFieldCoordinates (response: JsonNode) : Set<string * int * int
         range["endColumn"].GetValue<int>())
     |> Set.ofSeq
 
+let private assertFieldCoordinates expected (response: JsonNode) =
+    // A matched result with complete project coverage can still expire while emitting sites.
+    let resultSetComplete =
+        response["resultSetComplete"]
+        |> Option.ofObj
+        |> Option.exists (fun value -> value.GetValueKind() = JsonValueKind.True)
+
+    if not resultSetComplete then
+        Assert.Fail($"Cannot compare field coordinates: resultSetComplete must be true. Response: {response.ToJsonString()}")
+
+    let actual = actualFieldCoordinates response
+
+    if expected <> actual then
+        let missing = Set.difference expected actual
+        let unexpected = Set.difference actual expected
+        Assert.Fail($"Field coordinates differ. Missing: {missing}; unexpected: {unexpected}. Response: {response.ToJsonString()}")
+
 let private fieldSymbols (response: JsonNode) =
     response["sites"].AsArray()
     |> Seq.map (fun site -> stringValue site "symbolFullName")
@@ -242,7 +260,7 @@ type FindFieldResolutionTests(fixture: FieldResolutionFixture) =
     member _.``field sites exactly cover fixture-authored coordinates for all five edit shapes``() : Task = task {
         fixture.AssertBuilt()
         let! response = fixture.Bridge.Find(args fixture.Project "Model.Card")
-        Assert.Equal<Set<string * int * int * int * int>>(expectedFieldShapeCoordinates (), actualFieldCoordinates response)
+        assertFieldCoordinates (expectedFieldShapeCoordinates ()) response
         Assert.All(response["sites"].AsArray(), fun site -> Assert.Contains("Model.Card.", stringValue site "symbolFullName"))
     }
 
@@ -265,10 +283,10 @@ type FindFieldResolutionTests(fixture: FieldResolutionFixture) =
         try
             File.WriteAllText(fixture.Source, source + extraSource + "\n")
             let! response = fixture.Bridge.Find(args fixture.Project "Model.Card.Name")
+            assertFieldCoordinates expected response
             Assert.True(response.["coverage"].["complete"].GetValue<bool>(), response.ToJsonString())
             Assert.Equal("matched", stringValue response "outcome")
             Assert.Equal(0, response["projectsFailed"].GetValue<int>())
-            Assert.Equal<Set<string * int * int * int * int>>(expected, actualFieldCoordinates response)
             if hasErrors then Assert.True(response["projectDiagnosticsTotalCount"].GetValue<int>() > 0)
         finally
             File.WriteAllText(fixture.Source, source)
@@ -284,9 +302,9 @@ type FindFieldResolutionTests(fixture: FieldResolutionFixture) =
         let expectedLeft = expectedAmbiguousCoordinates "Left" "left"
         let expectedRight = expectedAmbiguousCoordinates "Right" "right"
 
-        Assert.Equal<Set<string * int * int * int * int>>(expectedLeft, actualFieldCoordinates left)
-        Assert.Equal<Set<string * int * int * int * int>>(expectedRight, actualFieldCoordinates right)
-        Assert.Equal<Set<string * int * int * int * int>>(Set.union expectedLeft expectedRight, actualFieldCoordinates both)
+        assertFieldCoordinates expectedLeft left
+        assertFieldCoordinates expectedRight right
+        assertFieldCoordinates (Set.union expectedLeft expectedRight) both
         Assert.Equal<Set<string>>(set [ "FieldRepro.Ambiguous.Left.Card.Name" ], fieldSymbols left)
         Assert.Equal<Set<string>>(set [ "FieldRepro.Ambiguous.Right.Card.Name" ], fieldSymbols right)
         Assert.Equal<Set<string>>(Set.union (fieldSymbols left) (fieldSymbols right), fieldSymbols both)
@@ -427,6 +445,9 @@ type FindFieldResolutionTests(fixture: FieldResolutionFixture) =
                 findResponseConstructionBeforeStepOverride = beforeStep)
         let! response = bridge.Find({ args fixture.Project "Model.Card.Name" with maxResults = Some 1 })
         Assert.Equal("find_response_timeout", stringValue response "errorKind")
+        Assert.Equal("matched", stringValue response "outcome")
+        Assert.True(response.["coverage"].["complete"].GetValue<bool>())
+        Assert.False(response["resultSetComplete"].GetValue<bool>())
         Assert.False(response.["resolution"].["complete"].GetValue<bool>())
         Assert.True(response["totalSites"].GetValue<int>() > 0)
         Assert.True(response["nextCursor"] |> Option.ofObj |> Option.isNone)

@@ -306,7 +306,8 @@ The `evaluation` object identifies the evaluated source and restore state. LSP r
 **Key args:**
 - `projectPath` — optional after `set_project`
 - `maxFiles` / `maxResultsPerFile` — cap output on large projects
-- `filter` / `nameContains` — retain matching entries and omit files with no matches
+- `filter` — regex on entry names or signatures, not filenames
+- `nameContains` — match any listed substring in the name or signature, ignoring case. If both filters are supplied, both must pass. For a known file use `fcs_file_outline(path)`.
 - `includeTests` — include test source files; defaults to `true` when a test project is targeted directly
 - `timeoutMs` — non-negative end-to-end budget; default `60000`. Includes FCS queue admission,
   project evaluation, and every file scan.
