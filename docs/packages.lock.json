@@ -10,14 +10,14 @@
       },
       "Nacara.Core": {
         "type": "Direct",
-        "requested": "[2.0.0-beta.7, 2.0.0-beta.7]",
-        "resolved": "2.0.0-beta.7",
-        "contentHash": "XMpBy00Wf/v04M6KBlEK4JGtghayj4/GuyiwwRZVQHsU7yTRZcjq/aqK31gx1+Ego8vIl9cJGq/oHf29Q8mKAg==",
+        "requested": "[2.0.0-beta.8, 2.0.0-beta.8]",
+        "resolved": "2.0.0-beta.8",
+        "contentHash": "fIYNW5eqQpOFDv0g33G7HUUutb3hfBJmvXw2ZRsV5K/G6mC8jIqf9AUqjEh2lHozQ3XWSM+M1wh8FL3hE//2HA==",
         "dependencies": {
           "FSharp.Core": "10.1.300",
           "Feliz.ViewEngine": "1.0.3",
           "Microsoft.Extensions.FileSystemGlobbing": "10.0.11",
-          "YamlDotNet": "18.1.0"
+          "YamlDotNet": "18.1.2"
         }
       },
       "Nacara.Plugin.Assets.LightningCss": {
@@ -177,8 +177,8 @@
       },
       "YamlDotNet": {
         "type": "Transitive",
-        "resolved": "18.1.0",
-        "contentHash": "5K+9KFg2TdTl7VXv88Qzi/0lqK6JFoNP3lRuImPYGRV7K/QYklDyTrj4+A+KAki1JsQi6qKY+hDyY7d6WRqjrw=="
+        "resolved": "18.1.2",
+        "contentHash": "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w=="
       }
     }
   }
