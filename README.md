@@ -97,6 +97,11 @@ counts projects that the solution declares but that do not exist on disk; each h
 compile the requested `path`. For a snippet checked against a solution without a `path`,
 `projectSelectionNote` says which project was used.
 
+`fcs_tests_for_symbol` reports `complete: false` when a solution member is missing or a
+test project has compile errors; `coverage.projectsMissing` and
+`coverage.projectsWithErrors` count them. `find` with file scope reports
+`path_not_in_project` when the project does not compile that file.
+
 When only a file is given, the server uses the nearest project that lists that file, or
 that may include it through a glob or import. It does not evaluate a project that does
 not list the file.

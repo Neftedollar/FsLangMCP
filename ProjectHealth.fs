@@ -218,15 +218,16 @@ let private detectTestFrameworks (doc: XDocument) =
     |> Seq.distinct
     |> Seq.toArray
 
+let private isTestPackage (packageId: string) =
+    // Microsoft.NET.Test.Sdk sets IsTestProject for any framework, such as MSTest.
+    [ "xunit"; "nunit"; "expecto"; "Microsoft.NET.Test.Sdk" ]
+    |> List.exists (fun name -> packageId.Contains(name, StringComparison.OrdinalIgnoreCase))
+
 let private looksLikeTestProject (doc: XDocument) =
     boolProperty "IsTestProject" doc = Some true
     || doc.Descendants(xname "PackageReference")
-       |> Seq.exists (fun p ->
-           attr "Include" p
-           |> Option.exists (fun id ->
-               id.Contains("xunit", StringComparison.OrdinalIgnoreCase)
-               || id.Contains("nunit", StringComparison.OrdinalIgnoreCase)
-               || id.Contains("expecto", StringComparison.OrdinalIgnoreCase)))
+       |> Seq.choose (attr "Include")
+       |> Seq.exists isTestPackage
 
 /// Public test-project predicate reused by fcs_tests_for_symbol (#60). A project counts
 /// as a test project when <IsTestProject>true</IsTestProject> is set OR it references a
@@ -236,6 +237,65 @@ let isTestProjectFile (fsprojPath: string) : bool =
     match tryReadProject fsprojPath with
     | Error _ -> false
     | Ok doc -> looksLikeTestProject doc
+
+[<RequireQualifiedAccess>]
+type internal TestProjectEvidence =
+    | TestProject
+    | NotTestProject
+    /// The project's own XML does not say, but something it imports may.
+    | Undecided
+
+/// The cheap half of test-project detection: what the XML shows without running MSBuild.
+/// A repository often sets IsTestProject or the test framework in Directory.Build.props.
+let internal testProjectEvidence (fsprojPath: string) : TestProjectEvidence =
+    let elements names (doc: XDocument) =
+        doc.Descendants() |> Seq.filter (fun element -> List.contains element.Name.LocalName names)
+
+    let importsFile (doc: XDocument) =
+        elements [ "Import" ] doc
+        |> Seq.choose (attr "Project")
+        // A chained Directory.Build.* file is among the ancestors read below.
+        |> Seq.exists (fun path -> not (path.Contains("Directory.Build.", StringComparison.OrdinalIgnoreCase)))
+
+    let mentionsTests doc =
+        elements [ "IsTestProject" ] doc |> Seq.isEmpty |> not
+        || elements [ "PackageReference"; "GlobalPackageReference" ] doc
+           |> Seq.choose (attr "Include")
+           |> Seq.exists isTestPackage
+
+    let usesOtherSdk (doc: XDocument) =
+        attr "Sdk" doc.Root
+        |> Option.exists (fun sdk ->
+            sdk.Split(';', StringSplitOptions.TrimEntries)
+            |> Array.exists (fun name -> not (name.StartsWith("Microsoft.NET.Sdk", StringComparison.OrdinalIgnoreCase))))
+        || elements [ "Sdk" ] doc |> Seq.isEmpty |> not
+
+    let sharedFiles =
+        DirectoryInfo(Path.GetDirectoryName(Path.GetFullPath fsprojPath))
+        |> Seq.unfold (fun directory ->
+            if isNull directory then None else Some(directory.FullName, directory.Parent))
+        |> Seq.collect (fun directory ->
+            [ "Directory.Build.props"; "Directory.Build.targets"; "Directory.Packages.props" ]
+            |> List.map (fun name -> Path.Combine(directory, name)))
+        |> Seq.filter File.Exists
+
+    match tryReadProject fsprojPath with
+    | Error _ -> TestProjectEvidence.Undecided
+    | Ok doc when looksLikeTestProject doc -> TestProjectEvidence.TestProject
+    | Ok doc ->
+        let mayInherit =
+            importsFile doc
+            || usesOtherSdk doc
+            || sharedFiles
+               |> Seq.exists (fun path ->
+                   match tryReadProject path with
+                   | Error _ -> true
+                   | Ok shared -> mentionsTests shared || importsFile shared)
+
+        if mayInherit then
+            TestProjectEvidence.Undecided
+        else
+            TestProjectEvidence.NotTestProject
 
 /// Count test-method attribute occurrences in a source file. Best-effort regex
 /// scan — no dotnet test invocation. Matches both bare names and namespace-qualified
@@ -301,6 +361,10 @@ let private evaluatedTestFrameworks (snapshot: EvaluatedProjectSnapshot) =
     |> List.choose (fun package -> tryMapTestFramework package.PackageId)
     |> List.distinct
     |> List.toArray
+
+let internal isEvaluatedTestProject (snapshot: EvaluatedProjectSnapshot) =
+    snapshot.IsTestProject
+    || snapshot.PackageReferences |> List.exists (fun package -> isTestPackage package.PackageId)
 
 let private testProjectInfo (snapshot: EvaluatedProjectSnapshot) : JsonNode =
     let projectDir = snapshot.ProjectDirectory

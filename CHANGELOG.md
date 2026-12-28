@@ -22,6 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Errors after a line directive (`# 1 "Lexer.fsl"`) in a snippet are reported.
 - A snippet uses the project that its `path` belongs to when a solution is active.
 - Editing a script loaded with `#load` refreshes the options of the script that loads it.
+- `find` and `fcs_tests_for_symbol` no longer present an incomplete search as "not found":
+  - `fcs_tests_for_symbol` finds test projects that get `IsTestProject` or the test
+    framework from `Directory.Build.props`, another import or the project SDK, and projects
+    that reference `Microsoft.NET.Test.Sdk`.
+  - Missing member projects and compile errors in test projects make its coverage
+    incomplete (`projectsMissing`, `projectsWithErrors`). A target that does not exist or
+    has no F# projects gives `invalid_args`.
+  - `find` with `scope="file"` reports `path_not_in_project` for a file that the project
+    does not compile, and finds the solution member that lists a linked file.
+- `find` with `kind="position"` and `fcs_symbol_at_word` match `word` as a whole
+  identifier: `x` no longer selects `max`.
+- Qualified record fields such as `{ Outer.F = 1 }` are reported as writes or patterns,
+  not as `field-read`.
+- `enclosingTest` names the test for any self identifier, not `__` or `x`.
 
 ### Security
 

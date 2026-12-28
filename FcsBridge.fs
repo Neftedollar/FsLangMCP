@@ -45,6 +45,9 @@ let private findNearestFsproj (filePath: string) : string option =
     | NearestProject.Result.NotListed _
     | NearestProject.Result.NoProject -> None
 
+let private noProjectListsFileMessage (tool: string) (path: string) =
+    $"{tool} found no project that lists '{normalizePath path}'. Pass projectPath (.fsproj/.sln/.slnx) for the project that compiles it, or call set_project first."
+
 let private explicitFsproj (projectPath: string option) : string option =
     projectPath
     |> Option.map normalizePath
@@ -102,6 +105,18 @@ type private FieldSiteForms =
 /// syntactic form it appears in.
 module private FieldFormClassifier =
 
+    // A field can be qualified (`{ Outer.F = 1 }`) or nested (`{ x with Inner.F = 1 }`),
+    // so tag every identifier. Only field uses are ever looked up here, so the entries
+    // for a type or module qualifier are harmless.
+    let private tagIdents
+        (form: FieldSiteForm)
+        (idents: Ident list)
+        (d: System.Collections.Generic.Dictionary<FieldFormKey, FieldSiteForm>)
+        =
+        for ident in idents do
+            let r = ident.idRange
+            d[(r.StartLine, r.StartColumn)] <- form
+
     let private tagExprFields
         (form: FieldSiteForm)
         (fields: SynExprRecordField list)
@@ -109,9 +124,7 @@ module private FieldFormClassifier =
         =
         for field in fields do
             match field with
-            | SynExprRecordField((lid, _), _, _, _, _) ->
-                let r = lid.Range
-                d[(r.StartLine, r.StartColumn)] <- form
+            | SynExprRecordField((SynLongIdent(id = idents), _), _, _, _, _) -> tagIdents form idents d
 
     /// Walk the full parse tree using ParsedInput.fold (FCS 43.12+).
     /// ParsedInput.fold is a position-independent full-tree accumulator that visits
@@ -149,9 +162,8 @@ module private FieldFormClassifier =
                 | SyntaxNode.SynPat(SynPat.Record(fieldPats, _)) ->
                     for fieldPat in fieldPats do
                         match fieldPat with
-                        | NamePatPairField(fieldName = lid) ->
-                            let r = lid.Range
-                            state.ByStart[(r.StartLine, r.StartColumn)] <- FieldSiteForm.Pattern
+                        | NamePatPairField(fieldName = SynLongIdent(id = idents)) ->
+                            tagIdents FieldSiteForm.Pattern idents state.ByStart
                 | _ -> ()
 
                 state)
@@ -1899,7 +1911,8 @@ let private expectoLabelRegex =
 
 let private bindingNameRegex =
     System.Text.RegularExpressions.Regex(
-        """\b(?:let|member)\s+(?:rec\s+|inline\s+|mutable\s+|private\s+|internal\s+|this\.|_\.)*(``[^`]+``|[A-Za-z_][\w']*)""",
+        // The optional group is a self identifier of any name: `this.`, `_.`, `__.`, `x.`.
+        """\b(?:let|member)\s+(?:(?:rec|inline|mutable|private|internal|public)\s+)*(?:[A-Za-z_][\w']*\s*\.\s*)?(``[^`]+``|[A-Za-z_][\w']*)""",
         enclosingTestRegexOptions,
         enclosingTestRegexTimeout
     )
@@ -1918,6 +1931,10 @@ let private enclosingTestScopeBoundaryRegex =
         enclosingTestRegexOptions,
         enclosingTestRegexTimeout
     )
+
+/// The file a caller asked about is not compiled by the project that was analyzed.
+exception private PathNotInProjectException of string with
+    override this.Message = this.Data0
 
 type private EnclosingTestIdentity =
     { Name: string
@@ -4977,6 +4994,22 @@ type internal FcsBridge
             let spans = ResizeArray<int * int * string>()
             let mutable searchFrom = 0
             let mutable keepSearching = true
+            let isNameChar c = Char.IsLetterOrDigit c || c = '_'
+
+            // Match whole identifiers: `x` is not in `max`, `step` is not in `step'`.
+            let continuesBefore index =
+                isNameChar query[0]
+                && index > 0
+                && (isNameChar lineText[index - 1]
+                    // The quote of `'T` starts a type parameter; the one in `a'b` does not.
+                    || (lineText[index - 1] = '\'' && index > 1 && isNameChar lineText[index - 2]))
+
+            let continuesAfter index =
+                let last = query[query.Length - 1]
+
+                (isNameChar last || last = '\'')
+                && index < lineText.Length
+                && (isNameChar lineText[index] || lineText[index] = '\'')
 
             while keepSearching && searchFrom <= lineText.Length do
                 let index = lineText.IndexOf(query, searchFrom, StringComparison.Ordinal)
@@ -4984,8 +5017,12 @@ type internal FcsBridge
                 if index < 0 then
                     keepSearching <- false
                 else
-                    spans.Add(index, index + query.Length, query)
-                    searchFrom <- index + query.Length
+                    let finish = index + query.Length
+
+                    if not (continuesBefore index || continuesAfter finish) then
+                        spans.Add(index, finish, query)
+
+                    searchFrom <- finish
 
             spans |> Seq.toArray
         | _ -> identifierSpans lineText
@@ -8496,8 +8533,12 @@ type internal FcsBridge
                     jobj
                         [ "status", jstr "invalid_args"
                           "message",
-                          jstr
-                              "find needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first." ]
+                          jstr (
+                              match args.path |> Option.filter (String.IsNullOrWhiteSpace >> not) with
+                              | Some path -> noProjectListsFileMessage "find" path
+                              | None ->
+                                  "find needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first."
+                          ) ]
                     :> JsonNode
             | Ok(Some sweepTarget) ->
 
@@ -8594,10 +8635,19 @@ type internal FcsBridge
                                 let waiter =
                                     runFindTargetDiscovery
                                         "scoped-project"
-                                        path
+                                        // The answer depends on both. The length keeps two pairs from sharing a key.
+                                        $"{path}|{sweepTarget.Length}:{sweepTarget}"
                                         remainingWorkerBudget
                                         (fun shouldContinue ->
                                             findNearestProjectForRequest path shouldContinue
+                                            // A linked file is outside its project's directory.
+                                            |> Option.orElseWith (fun () ->
+                                                loadableMemberProjects
+                                                |> Seq.tryFind (fun project ->
+                                                    if not (shouldContinue ()) then
+                                                        raise (TimeoutException "The find deadline expired during scoped-project discovery.")
+
+                                                    NearestProject.ownership project path = NearestProject.Ownership.Listed))
                                             |> Option.map normalizePath
                                             |> Option.toArray
                                             |> FindTargetDiscoveryResult.Paths)
@@ -8660,8 +8710,13 @@ type internal FcsBridge
                         ResizeArray<string>()
                     | None ->
                         projectResolutionError <-
-                            Some
-                                $"scope='%s{scope}' requires projectPath to be a single .fsproj or path to resolve to one member project; a whole solution cannot be used as a single-project scope."
+                            match args.path |> Option.filter (String.IsNullOrWhiteSpace >> not) with
+                            | Some path ->
+                                Some
+                                    $"scope='%s{scope}' found no project of '%s{sweepTarget}' that lists '%s{normalizePath path}'. Pass projectPath for the .fsproj that compiles it, or use scope='workspace'."
+                            | None ->
+                                Some
+                                    $"scope='%s{scope}' requires projectPath to be a single .fsproj or path to resolve to one member project; a whole solution cannot be used as a single-project scope."
 
                         ResizeArray<string>()
                 | _ -> loadableMemberProjects
@@ -9003,6 +9058,19 @@ type internal FcsBridge
 
                     deadline.Telemetry.RecordCacheObservation("projectOptions", optionsCacheHit)
                     let options = optionsEntry.Options
+
+                    // Filtering this project's sites to a file it does not compile always
+                    // leaves none. That says nothing about the file, so it is not "not found".
+                    match fileScopePath with
+                    | Some path when
+                        options.SourceFiles
+                        |> Array.exists (fun source ->
+                            let source = Path.Combine(Path.GetDirectoryName options.ProjectFileName, source)
+                            String.Equals(normalizePath source, path, sourcePathComparison))
+                        |> not
+                        ->
+                        raise (PathNotInProjectException $"'{path}' is not compiled by '{fsproj}', so scope='file' has nothing to search. Pass projectPath for the project that compiles it.")
+                    | _ -> ()
 
                     // issue #131/#168 P1-07: memoize the whole-symbol-use enumeration by
                     // the shared content-addressed analysis snapshot. A cache HIT skips BOTH
@@ -9370,6 +9438,7 @@ type internal FcsBridge
                                   else
                                       match ex with
                                       | SdkPreflight.SdkPinUnsatisfiable _ -> "sdk_not_found"
+                                      | PathNotInProjectException _ -> "path_not_in_project"
                                       | ProjectSweepSnapshotChangedException _ -> "project_inputs_changed"
                                       | ProjectSweepSnapshotUnavailableException _ -> "project_snapshot_unavailable"
                                       | _ -> "project_failure"
@@ -11086,6 +11155,38 @@ type internal FcsBridge
     // is tagged with its nearest enclosing test ([<Fact>]/[<Theory>]/[<Test>]/testCase),
     // located by scanning the source lines upward. Shares ProjectSweepUses' (#131) per-project
     // use cache, so a `find` already run on the solution makes this nearly free.
+    /// Whether a project holds tests. Reads the XML first, and evaluates the project
+    /// only when the answer can come from an import (a shared props file, Paket, an SDK).
+    /// When evaluation fails the answer is true: sweeping the project then reports why.
+    member private this.IsTestProject(fsproj: string, remainingBudget: unit -> TimeSpan) : Task<bool> =
+        task {
+            match FsLangMcp.ProjectHealth.testProjectEvidence fsproj with
+            | FsLangMcp.ProjectHealth.TestProjectEvidence.TestProject -> return true
+            | FsLangMcp.ProjectHealth.TestProjectEvidence.NotTestProject -> return false
+            | FsLangMcp.ProjectHealth.TestProjectEvidence.Undecided ->
+                try
+                    let! entry = this.ResolveFsprojEntryWithinBudget(fsproj, Some remainingBudget)
+
+                    return
+                        entry.EvaluatedSnapshot
+                        |> Option.forall FsLangMcp.ProjectHealth.isEvaluatedTestProject
+                with _ ->
+                    return true
+        }
+
+    member private this.KeepTestProjects(projects: string array, remainingBudget: unit -> TimeSpan) : Task<string array> =
+        task {
+            let kept = ResizeArray<string>()
+
+            for project in projects do
+                let! isTest = this.IsTestProject(project, remainingBudget)
+
+                if isTest then
+                    kept.Add project
+
+            return kept.ToArray()
+        }
+
     member this.TestsForSymbol(args: FcsTestsForSymbolArgs, ?activeProjectPath: string) : Task<JsonNode> =
         task {
             match ArgsValidation.requireNonBlank "symbolQuery" args.symbolQuery with
@@ -11135,9 +11236,15 @@ type internal FcsBridge
                     jobj
                         [ "status", jstr "invalid_args"
                           "message",
-                          jstr
-                              "fcs_tests_for_symbol needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first." ]
+                          jstr (
+                              match args.path |> Option.filter (String.IsNullOrWhiteSpace >> not) with
+                              | Some path -> noProjectListsFileMessage "fcs_tests_for_symbol" path
+                              | None ->
+                                  "fcs_tests_for_symbol needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first."
+                          ) ]
                     :> JsonNode
+            | Some sweepTarget when not (File.Exists sweepTarget || Directory.Exists sweepTarget) ->
+                return invalidArgs $"projectPath does not exist: {sweepTarget}"
             | Some sweepTarget ->
 
             let sweepSw = System.Diagnostics.Stopwatch.StartNew()
@@ -11165,9 +11272,14 @@ type internal FcsBridge
                 else
                     StringComparison.Ordinal
 
-            let isRequestedSourceProject =
-                isFsproj sweepTarget
-                && not (FsLangMcp.ProjectHealth.isTestProjectFile sweepTarget)
+            let! isRequestedSourceProject =
+                task {
+                    if isFsproj sweepTarget then
+                        let! isTest = this.IsTestProject(sweepTarget, remainingBudget)
+                        return not isTest
+                    else
+                        return false
+                }
 
             // Keep explicit projectPath as the requested SOURCE context, but use the
             // separately supplied active solution for reverse test-project discovery.
@@ -11196,9 +11308,21 @@ type internal FcsBridge
             // This intentionally sweeps every test project in the active solution: reverse
             // ProjectReference filtering requires an additional evaluated-MSBuild pass and
             // is not needed for correctness. Coverage reports the exact requested set.
-            let testProjects =
-                SolutionParsing.listProjects discoveryTarget
-                |> Array.filter FsLangMcp.ProjectHealth.isTestProjectFile
+            let declaredProjects = SolutionParsing.discoverProjects discoveryTarget
+
+            if declaredProjects.Length = 0 then
+                return invalidArgs $"fcs_tests_for_symbol found no F# projects in: {discoveryTarget}"
+            else
+
+            // Whether a missing project has tests is unknown, so none can be ruled out.
+            let missingProjects =
+                declaredProjects |> Array.filter SolutionParsing.isMissing |> Array.map SolutionParsing.projectPath
+
+            let! testProjects =
+                this.KeepTestProjects(
+                    declaredProjects |> Array.filter SolutionParsing.isLoadable |> Array.map SolutionParsing.projectPath,
+                    remainingBudget
+                )
 
             // A production .fsproj cannot reveal projects that reference it. In particular,
             // without a separately supplied active solution, a zero-project result here is
@@ -11334,6 +11458,19 @@ type internal FcsBridge
             let mutable projectsFailed = 0
             let mutable projectsTimedOut = 0
             let mutable projectsBusy = 0
+            let mutable projectsWithErrors = 0
+
+            for missing in missingProjects do
+                perProject.Add(
+                    jobj
+                        [ "project", jstr (Path.GetFileNameWithoutExtension missing)
+                          "fsproj", jstr (normalizePath missing)
+                          "status", jstr "missing"
+                          "errorKind", jstr "project_not_found"
+                          "retryable", jbool false
+                          "error", jstr $"Declared project does not exist: {missing}" ]
+                    :> JsonNode
+                )
 
             for fsproj in testProjects do
                 let projSw = System.Diagnostics.Stopwatch.StartNew()
@@ -11366,7 +11503,7 @@ type internal FcsBridge
                         | Some overrideWait -> max 1 (overrideWait remainingMs)
                         | None -> remainingMs
 
-                    let! allUses, _ = this.ProjectSweepUses(usesKey, options, projectSweepWaitMs)
+                    let! allUses, diagnostics = this.ProjectSweepUses(usesKey, options, projectSweepWaitMs)
 
                     if remainingBudget () <= TimeSpan.Zero then
                         raise (TimeoutException($"Overall tests_for_symbol budget of %d{sweepBudgetMs}ms was exhausted."))
@@ -11415,12 +11552,22 @@ type internal FcsBridge
                     scannedOk <- scannedOk + 1
                     projSw.Stop()
 
+                    // FCS reports no symbol uses for code it could not parse or type.
+                    let errorCount =
+                        diagnostics
+                        |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+                        |> Array.length
+
+                    if errorCount > 0 then
+                        projectsWithErrors <- projectsWithErrors + 1
+
                     perProject.Add(
                         jobj
                             [ "project", jstr projDisplay
                               "fsproj", jstr (normalizePath fsproj)
                               "status", jstr "analyzed"
                               "matchedSites", jint matchedSites
+                              "errorCount", jint errorCount
                               "elapsedMs", jint (int projSw.ElapsedMilliseconds) ]
                         :> JsonNode
                     )
@@ -11538,6 +11685,8 @@ type internal FcsBridge
                 && projectsFailed = 0
                 && projectsTimedOut = 0
                 && projectsBusy = 0
+                && missingProjects.Length = 0
+                && projectsWithErrors = 0
 
             let status =
                 if coverageComplete then
@@ -11562,7 +11711,9 @@ type internal FcsBridge
                       "projectsScanned", jint scannedOk
                       "projectsFailed", jint projectsFailed
                       "projectsTimedOut", jint projectsTimedOut
-                      "projectsBusy", jint projectsBusy ]
+                      "projectsBusy", jint projectsBusy
+                      "projectsMissing", jint missingProjects.Length
+                      "projectsWithErrors", jint projectsWithErrors ]
                 :> JsonNode
 
             let messageFields =
@@ -11570,6 +11721,10 @@ type internal FcsBridge
                     [ ("message",
                        jstr
                            $"'%s{sweepTarget}' is a non-test .fsproj and cannot reveal test projects that reference it. No active .sln/.slnx containing that source project was available as the separate discovery context. Call set_project with the containing solution, or pass its .sln/.slnx (or workspace directory) as projectPath, to widen tests_for_symbol coverage.") ]
+                elif scannedOk = testProjects.Length && not coverageComplete then
+                    [ ("message",
+                       jstr
+                           $"The test-site result is incomplete: %d{projectsWithErrors} scanned test project(s) have compile errors, which hide uses in the affected code, and %d{missingProjects.Length} declared project(s) do not exist. See perProject; fix these before trusting zero.") ]
                 elif not coverageComplete then
                     [ ("message",
                        jstr
