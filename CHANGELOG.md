@@ -22,12 +22,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Errors after a line directive (`# 1 "Lexer.fsl"`) in a snippet are reported.
 - A snippet uses the project that its `path` belongs to when a solution is active.
 - Editing a script loaded with `#load` refreshes the options of the script that loads it.
+- `find` and `fcs_tests_for_symbol` no longer present an incomplete search as "not found":
+  - `fcs_tests_for_symbol` finds test projects that get `IsTestProject` or the test
+    framework from `Directory.Build.props`, another import or the project SDK, and projects
+    that reference `Microsoft.NET.Test.Sdk`.
+  - Missing member projects and compile errors in test projects make its coverage
+    incomplete (`projectsMissing`, `projectsWithErrors`). A target that does not exist or
+    has no F# projects gives `invalid_args`.
+  - `find` with `scope="file"` reports `path_not_in_project` for a file that the project
+    does not compile, and finds the solution member that lists a linked file.
+- `find` with `kind="position"` and `fcs_symbol_at_word` match `word` as a whole
+  identifier: `x` no longer selects `max`.
+- Qualified record fields such as `{ Outer.F = 1 }` are reported as writes or patterns,
+  not as `field-read`.
+- `enclosingTest` names the test for any self identifier, not `__` or `x`.
+- `check` honours `timeoutMs` for `scope="file"` and `scope="snippet"`: it answers `unknown`
+  with `blockingReason.errorKind` `timeout` at the deadline instead of waiting for the compiler.
+- A very long operator chain or thousands of sequential `let`s in one function no longer
+  crash the server in `find`, `fcs_review_scan` or `check`.
+- The server exits within about two seconds after the client disconnects or it receives
+  SIGTERM, even while the compiler is busy, and stops its child processes.
+- Cancelling `fcs_get_project_options` stops the `proj-info` process.
+- `fcs_signature_status` compares declarations by kind and full name. It no longer misses
+  drift when another module has the same leaf name, and no longer reports operators, active
+  patterns, exceptions or `internal` values as drift. Rows have `fullName`.
+- `fcs_check_compile_order` no longer suggests a move because a parameter has the same name,
+  and finds names that end in `'`. Projects it cannot check are listed in `projectsFailed`
+  (`status` `partial` or `error`) instead of counting as free of problems.
+- `fcs_review_scan` scans every project of a solution or directory, and answers `partial` for
+  files with syntax errors.
+- `fcs_public_api` answers `partial`, with `errorCount` and `missingFiles`, for a project that
+  does not compile.
+- `fcs_file_outline` and `fcs_project_outline`: `includePrivate=false` leaves private members
+  out, and default outlines show modules and types after the first 200 definitions.
+- `fcs_project_outline` keeps `nextCursor` when a file on the page is missing.
+- `fcs_create_file_plan` sees the sources of a project whose checkout is below a `bin` or
+  `obj` directory.
+- `fcs_make_internal_visible` leaves ``` ``quoted names`` ``` that contain `private` unchanged.
+- `project_health` reports `lastBuildSucceeded: null` when a source is newer than the assembly.
+- `textDocument_formatting` keeps CRLF line endings.
+- `fileGlob` accepts repeated `**` segments, `FSAC_ARGS` accepts quoted values, and a
+  malformed `.slnx` is reported as unreadable instead of empty.
 
 ### Security
 
 - A file path alone no longer makes the server run MSBuild for a project that does not
   list that file. Projects placed directly in a shared temporary directory such as `/tmp`
   are never selected implicitly.
+- `fsautocomplete`, `fsharp-analyzers`, `proj-info` and `dotnet` are started from `PATH`
+  only. A file with one of these names in the server's working directory, for example at the
+  root of a cloned repository, is no longer run instead.
 
 ### Tests and CI
 

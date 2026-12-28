@@ -51,6 +51,9 @@
     <Compile Include="CheckTests.fs" />
     <Compile Include="CheckPresentationTests.fs" />
     <Compile Include="ProjectSelectionTests.fs" />
+    <Compile Include="SearchCoverageTests.fs" />
+    <Compile Include="ProcessSafetyTests.fs" />
+    <Compile Include="ToolAnswerTests.fs" />
     <Compile Include="ScriptCheckTests.fs" />
     <Compile Include="ConstructorDiagnosticsTests.fs" />
     <Compile Include="NugetPackageMapTests.fs" />

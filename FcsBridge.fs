@@ -45,6 +45,9 @@ let private findNearestFsproj (filePath: string) : string option =
     | NearestProject.Result.NotListed _
     | NearestProject.Result.NoProject -> None
 
+let private noProjectListsFileMessage (tool: string) (path: string) =
+    $"{tool} found no project that lists '{normalizePath path}'. Pass projectPath (.fsproj/.sln/.slnx) for the project that compiles it, or call set_project first."
+
 let private explicitFsproj (projectPath: string option) : string option =
     projectPath
     |> Option.map normalizePath
@@ -102,6 +105,18 @@ type private FieldSiteForms =
 /// syntactic form it appears in.
 module private FieldFormClassifier =
 
+    // A field can be qualified (`{ Outer.F = 1 }`) or nested (`{ x with Inner.F = 1 }`),
+    // so tag every identifier. Only field uses are ever looked up here, so the entries
+    // for a type or module qualifier are harmless.
+    let private tagIdents
+        (form: FieldSiteForm)
+        (idents: Ident list)
+        (d: System.Collections.Generic.Dictionary<FieldFormKey, FieldSiteForm>)
+        =
+        for ident in idents do
+            let r = ident.idRange
+            d[(r.StartLine, r.StartColumn)] <- form
+
     let private tagExprFields
         (form: FieldSiteForm)
         (fields: SynExprRecordField list)
@@ -109,11 +124,10 @@ module private FieldFormClassifier =
         =
         for field in fields do
             match field with
-            | SynExprRecordField((lid, _), _, _, _, _) ->
-                let r = lid.Range
-                d[(r.StartLine, r.StartColumn)] <- form
+            | SynExprRecordField((SynLongIdent(id = idents), _), _, _, _, _) -> tagIdents form idents d
 
-    /// Walk the full parse tree using ParsedInput.fold (FCS 43.12+).
+    /// Walk the full parse tree using ParsedInput.fold (FCS 43.12+), on a stack large
+    /// enough for deeply nested source (see SyntaxTree.fold).
     /// ParsedInput.fold is a position-independent full-tree accumulator that visits
     /// every SyntaxNode in the tree, including those inside type member bodies,
     /// for-loops, CE binds, object expressions, and all other expression-containing arms.
@@ -131,7 +145,7 @@ module private FieldFormClassifier =
             let acc = empty ()
 
             (acc, input)
-            ||> ParsedInput.fold (fun state _path node ->
+            ||> SyntaxTree.fold (fun state _path node ->
                 match node with
                 | SyntaxNode.SynExpr(SynExpr.Record(_, copyInfo, fields, _)) ->
                     tagExprFields
@@ -149,9 +163,8 @@ module private FieldFormClassifier =
                 | SyntaxNode.SynPat(SynPat.Record(fieldPats, _)) ->
                     for fieldPat in fieldPats do
                         match fieldPat with
-                        | NamePatPairField(fieldName = lid) ->
-                            let r = lid.Range
-                            state.ByStart[(r.StartLine, r.StartColumn)] <- FieldSiteForm.Pattern
+                        | NamePatPairField(fieldName = SynLongIdent(id = idents)) ->
+                            tagIdents FieldSiteForm.Pattern idents state.ByStart
                 | _ -> ()
 
                 state)
@@ -1863,7 +1876,7 @@ module private ReviewScanner =
                 add LargeFunction headPat.Range $"large binding (~{span} lines) — consider decomposing for readability"
 
         (acc, input)
-        ||> ParsedInput.fold (fun acc _path node ->
+        ||> SyntaxTree.fold (fun acc _path node ->
             match node with
             | SyntaxNode.SynExpr expr -> scanExpr expr
             | SyntaxNode.SynBinding binding -> scanBinding binding
@@ -1899,7 +1912,8 @@ let private expectoLabelRegex =
 
 let private bindingNameRegex =
     System.Text.RegularExpressions.Regex(
-        """\b(?:let|member)\s+(?:rec\s+|inline\s+|mutable\s+|private\s+|internal\s+|this\.|_\.)*(``[^`]+``|[A-Za-z_][\w']*)""",
+        // The optional group is a self identifier of any name: `this.`, `_.`, `__.`, `x.`.
+        """\b(?:let|member)\s+(?:(?:rec|inline|mutable|private|internal|public)\s+)*(?:[A-Za-z_][\w']*\s*\.\s*)?(``[^`]+``|[A-Za-z_][\w']*)""",
         enclosingTestRegexOptions,
         enclosingTestRegexTimeout
     )
@@ -1918,6 +1932,10 @@ let private enclosingTestScopeBoundaryRegex =
         enclosingTestRegexOptions,
         enclosingTestRegexTimeout
     )
+
+/// The file a caller asked about is not compiled by the project that was analyzed.
+exception private PathNotInProjectException of string with
+    override this.Message = this.Data0
 
 type private EnclosingTestIdentity =
     { Name: string
@@ -2894,6 +2912,15 @@ let rec private boundedCheckWorkFailureIsBusy (ex: exn) =
     | _ when not (isNull ex.InnerException) -> boundedCheckWorkFailureIsBusy ex.InnerException
     | _ -> false
 
+/// A declaration that a .fsi and its implementation can both name.
+type internal SignatureEntry =
+    { DeclKind: string
+      /// Source path from the namespace down, with the arity of a generic type.
+      SourcePath: string
+      DeclName: string }
+
+    member this.Key = this.DeclKind, this.SourcePath
+
 /// No-queue admission for Check work that cannot be cancelled once it has started.
 /// Exact-key callers share a Lazy task outside this type; a distinct key is rejected
 /// immediately rather than becoming an abandoned waiter after its caller times out.
@@ -3569,6 +3596,11 @@ type internal FcsBridge
 
     let freshProjectChecksInFlight =
         ConcurrentDictionary<string, Lazy<Task<FSharpDiagnostic array * string * string * ConstructorDiagnostics.Enrichment>>>()
+
+    // File and snippet checks: FCS keeps working on an abandoned one after its caller got
+    // the timeout answer, so retries must not pile up behind it.
+    let fileCheckAdmission =
+        BoundedCheckWorkAdmission("file type-check", freshProjectCheckCapacity)
 
     let snapshotComputationAdmission =
         BoundedCheckWorkAdmission("project snapshot computation", 1)
@@ -4977,6 +5009,22 @@ type internal FcsBridge
             let spans = ResizeArray<int * int * string>()
             let mutable searchFrom = 0
             let mutable keepSearching = true
+            let isNameChar c = Char.IsLetterOrDigit c || c = '_'
+
+            // Match whole identifiers: `x` is not in `max`, `step` is not in `step'`.
+            let continuesBefore index =
+                isNameChar query[0]
+                && index > 0
+                && (isNameChar lineText[index - 1]
+                    // The quote of `'T` starts a type parameter; the one in `a'b` does not.
+                    || (lineText[index - 1] = '\'' && index > 1 && isNameChar lineText[index - 2]))
+
+            let continuesAfter index =
+                let last = query[query.Length - 1]
+
+                (isNameChar last || last = '\'')
+                && index < lineText.Length
+                && (isNameChar lineText[index] || lineText[index] = '\'')
 
             while keepSearching && searchFrom <= lineText.Length do
                 let index = lineText.IndexOf(query, searchFrom, StringComparison.Ordinal)
@@ -4984,8 +5032,12 @@ type internal FcsBridge
                 if index < 0 then
                     keepSearching <- false
                 else
-                    spans.Add(index, index + query.Length, query)
-                    searchFrom <- index + query.Length
+                    let finish = index + query.Length
+
+                    if not (continuesBefore index || continuesAfter finish) then
+                        spans.Add(index, finish, query)
+
+                    searchFrom <- finish
 
             spans |> Seq.toArray
         | _ -> identifierSpans lineText
@@ -6643,6 +6695,8 @@ type internal FcsBridge
                         checkResults.GetAllUsesOfAllSymbolsInFile()
                         |> Seq.filter _.IsFromDefinition
                         |> Seq.filter (fun symbolUse -> includeLocal || not (isNoisyLocalSymbol symbolUse))
+                        |> Seq.filter (fun symbolUse ->
+                            includePrivate || accessibilityString symbolUse.Symbol <> "private")
                         |> Seq.distinctBy (fun symbolUse ->
                             let r = symbolUse.Range
                             symbolUse.Symbol.FullName, r.StartLine, r.StartColumn, r.EndLine, r.EndColumn)
@@ -6665,8 +6719,8 @@ type internal FcsBridge
 
                     // entries: only the surfaced slice is mapped to full nodes, so signature
                     // formatting cost stays bounded by maxResults.
-                    let entries =
-                        allUses
+                    let toEntries (symbolUses: FSharpSymbolUse array) =
+                        symbolUses
                         |> Array.truncate maxResults
                         |> Array.map (fun symbolUse ->
                             let attributes = attributesOfSymbol symbolUse.Symbol
@@ -6681,6 +6735,8 @@ type internal FcsBridge
                                   "signature", jstr (symbolTypeString symbolUse.Symbol)
                                   "declarationRange", tryDeclarationRange symbolUse.Symbol ]
                             :> JsonNode)
+
+                    let entries = toEntries allUses
 
                     // Computation-expression operation names live in
                     // CustomOperationAttribute constructor arguments and are not implied by
@@ -6734,7 +6790,14 @@ type internal FcsBridge
                                    | r -> r.DeepClone()) ]
                             :> JsonNode)
 
-                    let headerEntries = headersOf entries
+                    // maxResults caps the headers themselves, not the definitions they are
+                    // picked from: a module after the first 200 members still shows up.
+                    let headerEntries =
+                        allUses
+                        |> Array.filter (fun symbolUse ->
+                            containerKinds |> Array.contains (symbolKind symbolUse.Symbol))
+                        |> toEntries
+                        |> headersOf
 
                     // The compact index is derived from the full symbol set so its total is
                     // truthful, but the surfaced rows obey BOTH maxResults and the same
@@ -8496,8 +8559,12 @@ type internal FcsBridge
                     jobj
                         [ "status", jstr "invalid_args"
                           "message",
-                          jstr
-                              "find needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first." ]
+                          jstr (
+                              match args.path |> Option.filter (String.IsNullOrWhiteSpace >> not) with
+                              | Some path -> noProjectListsFileMessage "find" path
+                              | None ->
+                                  "find needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first."
+                          ) ]
                     :> JsonNode
             | Ok(Some sweepTarget) ->
 
@@ -8594,10 +8661,19 @@ type internal FcsBridge
                                 let waiter =
                                     runFindTargetDiscovery
                                         "scoped-project"
-                                        path
+                                        // The answer depends on both. The length keeps two pairs from sharing a key.
+                                        $"{path}|{sweepTarget.Length}:{sweepTarget}"
                                         remainingWorkerBudget
                                         (fun shouldContinue ->
                                             findNearestProjectForRequest path shouldContinue
+                                            // A linked file is outside its project's directory.
+                                            |> Option.orElseWith (fun () ->
+                                                loadableMemberProjects
+                                                |> Seq.tryFind (fun project ->
+                                                    if not (shouldContinue ()) then
+                                                        raise (TimeoutException "The find deadline expired during scoped-project discovery.")
+
+                                                    NearestProject.ownership project path = NearestProject.Ownership.Listed))
                                             |> Option.map normalizePath
                                             |> Option.toArray
                                             |> FindTargetDiscoveryResult.Paths)
@@ -8660,8 +8736,13 @@ type internal FcsBridge
                         ResizeArray<string>()
                     | None ->
                         projectResolutionError <-
-                            Some
-                                $"scope='%s{scope}' requires projectPath to be a single .fsproj or path to resolve to one member project; a whole solution cannot be used as a single-project scope."
+                            match args.path |> Option.filter (String.IsNullOrWhiteSpace >> not) with
+                            | Some path ->
+                                Some
+                                    $"scope='%s{scope}' found no project of '%s{sweepTarget}' that lists '%s{normalizePath path}'. Pass projectPath for the .fsproj that compiles it, or use scope='workspace'."
+                            | None ->
+                                Some
+                                    $"scope='%s{scope}' requires projectPath to be a single .fsproj or path to resolve to one member project; a whole solution cannot be used as a single-project scope."
 
                         ResizeArray<string>()
                 | _ -> loadableMemberProjects
@@ -9003,6 +9084,19 @@ type internal FcsBridge
 
                     deadline.Telemetry.RecordCacheObservation("projectOptions", optionsCacheHit)
                     let options = optionsEntry.Options
+
+                    // Filtering this project's sites to a file it does not compile always
+                    // leaves none. That says nothing about the file, so it is not "not found".
+                    match fileScopePath with
+                    | Some path when
+                        options.SourceFiles
+                        |> Array.exists (fun source ->
+                            let source = Path.Combine(Path.GetDirectoryName options.ProjectFileName, source)
+                            String.Equals(normalizePath source, path, sourcePathComparison))
+                        |> not
+                        ->
+                        raise (PathNotInProjectException $"'{path}' is not compiled by '{fsproj}', so scope='file' has nothing to search. Pass projectPath for the project that compiles it.")
+                    | _ -> ()
 
                     // issue #131/#168 P1-07: memoize the whole-symbol-use enumeration by
                     // the shared content-addressed analysis snapshot. A cache HIT skips BOTH
@@ -9370,6 +9464,7 @@ type internal FcsBridge
                                   else
                                       match ex with
                                       | SdkPreflight.SdkPinUnsatisfiable _ -> "sdk_not_found"
+                                      | PathNotInProjectException _ -> "path_not_in_project"
                                       | ProjectSweepSnapshotChangedException _ -> "project_inputs_changed"
                                       | ProjectSweepSnapshotUnavailableException _ -> "project_snapshot_unavailable"
                                       | _ -> "project_failure"
@@ -11086,6 +11181,38 @@ type internal FcsBridge
     // is tagged with its nearest enclosing test ([<Fact>]/[<Theory>]/[<Test>]/testCase),
     // located by scanning the source lines upward. Shares ProjectSweepUses' (#131) per-project
     // use cache, so a `find` already run on the solution makes this nearly free.
+    /// Whether a project holds tests. Reads the XML first, and evaluates the project
+    /// only when the answer can come from an import (a shared props file, Paket, an SDK).
+    /// When evaluation fails the answer is true: sweeping the project then reports why.
+    member private this.IsTestProject(fsproj: string, remainingBudget: unit -> TimeSpan) : Task<bool> =
+        task {
+            match FsLangMcp.ProjectHealth.testProjectEvidence fsproj with
+            | FsLangMcp.ProjectHealth.TestProjectEvidence.TestProject -> return true
+            | FsLangMcp.ProjectHealth.TestProjectEvidence.NotTestProject -> return false
+            | FsLangMcp.ProjectHealth.TestProjectEvidence.Undecided ->
+                try
+                    let! entry = this.ResolveFsprojEntryWithinBudget(fsproj, Some remainingBudget)
+
+                    return
+                        entry.EvaluatedSnapshot
+                        |> Option.forall FsLangMcp.ProjectHealth.isEvaluatedTestProject
+                with _ ->
+                    return true
+        }
+
+    member private this.KeepTestProjects(projects: string array, remainingBudget: unit -> TimeSpan) : Task<string array> =
+        task {
+            let kept = ResizeArray<string>()
+
+            for project in projects do
+                let! isTest = this.IsTestProject(project, remainingBudget)
+
+                if isTest then
+                    kept.Add project
+
+            return kept.ToArray()
+        }
+
     member this.TestsForSymbol(args: FcsTestsForSymbolArgs, ?activeProjectPath: string) : Task<JsonNode> =
         task {
             match ArgsValidation.requireNonBlank "symbolQuery" args.symbolQuery with
@@ -11135,9 +11262,15 @@ type internal FcsBridge
                     jobj
                         [ "status", jstr "invalid_args"
                           "message",
-                          jstr
-                              "fcs_tests_for_symbol needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first." ]
+                          jstr (
+                              match args.path |> Option.filter (String.IsNullOrWhiteSpace >> not) with
+                              | Some path -> noProjectListsFileMessage "fcs_tests_for_symbol" path
+                              | None ->
+                                  "fcs_tests_for_symbol needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first."
+                          ) ]
                     :> JsonNode
+            | Some sweepTarget when not (File.Exists sweepTarget || Directory.Exists sweepTarget) ->
+                return invalidArgs $"projectPath does not exist: {sweepTarget}"
             | Some sweepTarget ->
 
             let sweepSw = System.Diagnostics.Stopwatch.StartNew()
@@ -11165,9 +11298,14 @@ type internal FcsBridge
                 else
                     StringComparison.Ordinal
 
-            let isRequestedSourceProject =
-                isFsproj sweepTarget
-                && not (FsLangMcp.ProjectHealth.isTestProjectFile sweepTarget)
+            let! isRequestedSourceProject =
+                task {
+                    if isFsproj sweepTarget then
+                        let! isTest = this.IsTestProject(sweepTarget, remainingBudget)
+                        return not isTest
+                    else
+                        return false
+                }
 
             // Keep explicit projectPath as the requested SOURCE context, but use the
             // separately supplied active solution for reverse test-project discovery.
@@ -11196,9 +11334,21 @@ type internal FcsBridge
             // This intentionally sweeps every test project in the active solution: reverse
             // ProjectReference filtering requires an additional evaluated-MSBuild pass and
             // is not needed for correctness. Coverage reports the exact requested set.
-            let testProjects =
-                SolutionParsing.listProjects discoveryTarget
-                |> Array.filter FsLangMcp.ProjectHealth.isTestProjectFile
+            let declaredProjects = SolutionParsing.discoverProjects discoveryTarget
+
+            if declaredProjects.Length = 0 then
+                return invalidArgs $"fcs_tests_for_symbol has nothing to search: {SolutionParsing.noProjectsReason discoveryTarget}"
+            else
+
+            // Whether a missing project has tests is unknown, so none can be ruled out.
+            let missingProjects =
+                declaredProjects |> Array.filter SolutionParsing.isMissing |> Array.map SolutionParsing.projectPath
+
+            let! testProjects =
+                this.KeepTestProjects(
+                    declaredProjects |> Array.filter SolutionParsing.isLoadable |> Array.map SolutionParsing.projectPath,
+                    remainingBudget
+                )
 
             // A production .fsproj cannot reveal projects that reference it. In particular,
             // without a separately supplied active solution, a zero-project result here is
@@ -11334,6 +11484,19 @@ type internal FcsBridge
             let mutable projectsFailed = 0
             let mutable projectsTimedOut = 0
             let mutable projectsBusy = 0
+            let mutable projectsWithErrors = 0
+
+            for missing in missingProjects do
+                perProject.Add(
+                    jobj
+                        [ "project", jstr (Path.GetFileNameWithoutExtension missing)
+                          "fsproj", jstr (normalizePath missing)
+                          "status", jstr "missing"
+                          "errorKind", jstr "project_not_found"
+                          "retryable", jbool false
+                          "error", jstr $"Declared project does not exist: {missing}" ]
+                    :> JsonNode
+                )
 
             for fsproj in testProjects do
                 let projSw = System.Diagnostics.Stopwatch.StartNew()
@@ -11366,7 +11529,7 @@ type internal FcsBridge
                         | Some overrideWait -> max 1 (overrideWait remainingMs)
                         | None -> remainingMs
 
-                    let! allUses, _ = this.ProjectSweepUses(usesKey, options, projectSweepWaitMs)
+                    let! allUses, diagnostics = this.ProjectSweepUses(usesKey, options, projectSweepWaitMs)
 
                     if remainingBudget () <= TimeSpan.Zero then
                         raise (TimeoutException($"Overall tests_for_symbol budget of %d{sweepBudgetMs}ms was exhausted."))
@@ -11415,12 +11578,22 @@ type internal FcsBridge
                     scannedOk <- scannedOk + 1
                     projSw.Stop()
 
+                    // FCS reports no symbol uses for code it could not parse or type.
+                    let errorCount =
+                        diagnostics
+                        |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+                        |> Array.length
+
+                    if errorCount > 0 then
+                        projectsWithErrors <- projectsWithErrors + 1
+
                     perProject.Add(
                         jobj
                             [ "project", jstr projDisplay
                               "fsproj", jstr (normalizePath fsproj)
                               "status", jstr "analyzed"
                               "matchedSites", jint matchedSites
+                              "errorCount", jint errorCount
                               "elapsedMs", jint (int projSw.ElapsedMilliseconds) ]
                         :> JsonNode
                     )
@@ -11538,6 +11711,8 @@ type internal FcsBridge
                 && projectsFailed = 0
                 && projectsTimedOut = 0
                 && projectsBusy = 0
+                && missingProjects.Length = 0
+                && projectsWithErrors = 0
 
             let status =
                 if coverageComplete then
@@ -11562,7 +11737,9 @@ type internal FcsBridge
                       "projectsScanned", jint scannedOk
                       "projectsFailed", jint projectsFailed
                       "projectsTimedOut", jint projectsTimedOut
-                      "projectsBusy", jint projectsBusy ]
+                      "projectsBusy", jint projectsBusy
+                      "projectsMissing", jint missingProjects.Length
+                      "projectsWithErrors", jint projectsWithErrors ]
                 :> JsonNode
 
             let messageFields =
@@ -11570,6 +11747,10 @@ type internal FcsBridge
                     [ ("message",
                        jstr
                            $"'%s{sweepTarget}' is a non-test .fsproj and cannot reveal test projects that reference it. No active .sln/.slnx containing that source project was available as the separate discovery context. Call set_project with the containing solution, or pass its .sln/.slnx (or workspace directory) as projectPath, to widen tests_for_symbol coverage.") ]
+                elif scannedOk = testProjects.Length && not coverageComplete then
+                    [ ("message",
+                       jstr
+                           $"The test-site result is incomplete: %d{projectsWithErrors} scanned test project(s) have compile errors, which hide uses in the affected code, and %d{missingProjects.Length} declared project(s) do not exist. See perProject; fix these before trusting zero.") ]
                 elif not coverageComplete then
                     [ ("message",
                        jstr
@@ -12694,116 +12875,136 @@ type internal FcsBridge
                     match resolveSnippetProject args.projectPath args.path with
                     | Error reason -> return invalid reason
                     | Ok(fsproj, projectSelectionNote) ->
-                        let! options, optionsSource = this.ResolveFsprojOptions(fsproj)
-                        let ext = if mode = "fsi" then ".fsi" else ".fs"
+                        let runSnippetCheck () =
+                            task {
+                                let! options, optionsSource = this.ResolveFsprojOptions(fsproj)
+                                let ext = if mode = "fsi" then ".fsi" else ".fs"
 
-                        let snippetFile = createSnippetFile "fslangmcp_check" ext
+                                let snippetFile = createSnippetFile "fslangmcp_check" ext
+
+                                try
+                                    File.WriteAllText(snippetFile, snippetText)
+
+                                    let snippetSourceFiles =
+                                        match snippetPosition with
+                                        | "start" -> Array.append [| snippetFile |] options.SourceFiles
+                                        | _ -> Array.append options.SourceFiles [| snippetFile |]
+
+                                    let modifiedOptions =
+                                        { options with
+                                            SourceFiles = snippetSourceFiles }
+
+                                    let sourceText = SourceText.ofString snippetText
+
+                                    let! parseResults, checkAnswer =
+                                        checker.ParseAndCheckFileInProject(snippetFile, 0, sourceText, modifiedOptions)
+                                        |> asTask
+
+                                    let checkDiagnostics, succeeded =
+                                        match checkAnswer with
+                                        | FSharpCheckFileAnswer.Succeeded r -> r.Diagnostics, true
+                                        | FSharpCheckFileAnswer.Aborted -> [||], false
+
+                                    // The caller sent text, not a file: everything below scopes the
+                                    // diagnostic list to the snippet's CONTENT (#187).
+                                    //  - keep only diagnostics attached to the temp file — the rest
+                                    //    (missing Compile entries, synthetic 'startup') describe the
+                                    //    project context, which file/project scope already reports;
+                                    //  - drop FS0222 (must begin with namespace/module) and FS0225
+                                    //    (source-file bookkeeping): both describe the temp-file
+                                    //    wrapper, so a valid bare `let` snippet is clean, not errors;
+                                    //  - dedup — FS0222-style diagnostics arrive identically in both
+                                    //    the parse and the check halves of the append.
+                                    //  - `# 1 "Lexer.fsl"` in generated code moves the diagnostics that
+                                    //    follow it to that name; they are still about the snippet.
+                                    let snippetPath = normalizePath snippetFile
+                                    let directiveFiles = SnippetLineDirectives.fileNames snippetText
+
+                                    let reportedFile (d: FSharpDiagnostic) =
+                                        let fileName = normalizePath d.FileName
+
+                                        if fileName = snippetPath then
+                                            Some "snippet"
+                                        else
+                                            // The directive may name a real project file. Then its own
+                                            // errors count too: better than a false "clean".
+                                            directiveFiles
+                                            |> Array.tryFind (fun name -> Path.GetFileName name = Path.GetFileName fileName)
+
+                                    let allDiags =
+                                        Array.append parseResults.Diagnostics checkDiagnostics
+                                        |> Array.filter (reportedFile >> Option.isSome)
+                                        |> Array.filter (fun d -> d.ErrorNumber <> 222 && d.ErrorNumber <> 225)
+                                        |> Array.distinctBy (fun d ->
+                                            d.ErrorNumber, d.Severity, d.StartLine, d.StartColumn, d.EndLine, d.EndColumn, d.Message)
+
+                                    let errorCount, warningCount = countDiagnosticsBySeverity allDiags
+                                    let infoCount = countInfoDiagnostics allDiags
+
+                                    let verdict, analyzed, reason =
+                                        if not succeeded then
+                                            "unknown", false, Some "Type checking was aborted; snippet verdict is indeterminate."
+                                        elif errorCount > 0 then
+                                            "errors", true, None
+                                        else
+                                            "clean", true, None
+
+                                    let enrichment =
+                                        match checkAnswer with
+                                        | FSharpCheckFileAnswer.Succeeded results ->
+                                            ConstructorDiagnostics.fromFileResults parseResults results
+                                        | FSharpCheckFileAnswer.Aborted -> ConstructorDiagnostics.empty
+
+                                    let nodes, _ = surfaceFcs enrichment allDiags
+
+                                    // Surface the logical name instead of leaking a /tmp path the
+                                    // caller never made.
+                                    for node, diagnostic in Array.zip nodes allDiags do
+                                        node["file"] <- jstr (reportedFile diagnostic |> Option.defaultValue "snippet")
+
+                                    return
+                                        build
+                                            verdict
+                                            analyzed
+                                            "fcs"
+                                            None
+                                            errorCount
+                                            warningCount
+                                            infoCount
+                                            allDiags.Length
+                                            nodes
+                                            [||] // synthetic temp file — no meaningful source path to surface
+                                            reason
+                                            [ "mode", jstr mode
+                                              "snippetPosition", jstr snippetPosition
+                                              "projectFileName", jstr options.ProjectFileName
+                                              "projectSelectionNote",
+                                              (projectSelectionNote |> Option.map jstr |> Option.defaultValue null)
+                                              "optionsSource", jstr optionsSource ]
+                                finally
+                                    try
+                                        if File.Exists snippetFile then
+                                            File.Delete snippetFile
+                                    with _ ->
+                                        ()
+                            }
+
+                        let blockedSnippet failure =
+                            build "unknown" false "fcs" None 0 0 0 0 [||] [||] (Some(blockingFailureMessage failure))
+                                ([ "mode", jstr mode
+                                   "snippetPosition", jstr snippetPosition
+                                   "projectFileName", jstr fsproj
+                                   "projectSelectionNote",
+                                   (projectSelectionNote |> Option.map jstr |> Option.defaultValue null) ]
+                                 @ blockingFields failure)
 
                         try
-                            File.WriteAllText(snippetFile, snippetText)
+                            let! completed =
+                                awaitWithinOverallBudget (fun () -> fileCheckAdmission.TryRun(fsproj, runSnippetCheck))
 
-                            let snippetSourceFiles =
-                                match snippetPosition with
-                                | "start" -> Array.append [| snippetFile |] options.SourceFiles
-                                | _ -> Array.append options.SourceFiles [| snippetFile |]
-
-                            let modifiedOptions =
-                                { options with
-                                    SourceFiles = snippetSourceFiles }
-
-                            let sourceText = SourceText.ofString snippetText
-
-                            let! parseResults, checkAnswer =
-                                checker.ParseAndCheckFileInProject(snippetFile, 0, sourceText, modifiedOptions)
-                                |> asTask
-
-                            let checkDiagnostics, succeeded =
-                                match checkAnswer with
-                                | FSharpCheckFileAnswer.Succeeded r -> r.Diagnostics, true
-                                | FSharpCheckFileAnswer.Aborted -> [||], false
-
-                            // The caller sent text, not a file: everything below scopes the
-                            // diagnostic list to the snippet's CONTENT (#187).
-                            //  - keep only diagnostics attached to the temp file — the rest
-                            //    (missing Compile entries, synthetic 'startup') describe the
-                            //    project context, which file/project scope already reports;
-                            //  - drop FS0222 (must begin with namespace/module) and FS0225
-                            //    (source-file bookkeeping): both describe the temp-file
-                            //    wrapper, so a valid bare `let` snippet is clean, not errors;
-                            //  - dedup — FS0222-style diagnostics arrive identically in both
-                            //    the parse and the check halves of the append.
-                            //  - `# 1 "Lexer.fsl"` in generated code moves the diagnostics that
-                            //    follow it to that name; they are still about the snippet.
-                            let snippetPath = normalizePath snippetFile
-                            let directiveFiles = SnippetLineDirectives.fileNames snippetText
-
-                            let reportedFile (d: FSharpDiagnostic) =
-                                let fileName = normalizePath d.FileName
-
-                                if fileName = snippetPath then
-                                    Some "snippet"
-                                else
-                                    // The directive may name a real project file. Then its own
-                                    // errors count too: better than a false "clean".
-                                    directiveFiles
-                                    |> Array.tryFind (fun name -> Path.GetFileName name = Path.GetFileName fileName)
-
-                            let allDiags =
-                                Array.append parseResults.Diagnostics checkDiagnostics
-                                |> Array.filter (reportedFile >> Option.isSome)
-                                |> Array.filter (fun d -> d.ErrorNumber <> 222 && d.ErrorNumber <> 225)
-                                |> Array.distinctBy (fun d ->
-                                    d.ErrorNumber, d.Severity, d.StartLine, d.StartColumn, d.EndLine, d.EndColumn, d.Message)
-
-                            let errorCount, warningCount = countDiagnosticsBySeverity allDiags
-                            let infoCount = countInfoDiagnostics allDiags
-
-                            let verdict, analyzed, reason =
-                                if not succeeded then
-                                    "unknown", false, Some "Type checking was aborted; snippet verdict is indeterminate."
-                                elif errorCount > 0 then
-                                    "errors", true, None
-                                else
-                                    "clean", true, None
-
-                            let enrichment =
-                                match checkAnswer with
-                                | FSharpCheckFileAnswer.Succeeded results ->
-                                    ConstructorDiagnostics.fromFileResults parseResults results
-                                | FSharpCheckFileAnswer.Aborted -> ConstructorDiagnostics.empty
-
-                            let nodes, _ = surfaceFcs enrichment allDiags
-
-                            // Surface the logical name instead of leaking a /tmp path the
-                            // caller never made.
-                            for node, diagnostic in Array.zip nodes allDiags do
-                                node["file"] <- jstr (reportedFile diagnostic |> Option.defaultValue "snippet")
-
-                            return
-                                build
-                                    verdict
-                                    analyzed
-                                    "fcs"
-                                    None
-                                    errorCount
-                                    warningCount
-                                    infoCount
-                                    allDiags.Length
-                                    nodes
-                                    [||] // synthetic temp file — no meaningful source path to surface
-                                    reason
-                                    [ "mode", jstr mode
-                                      "snippetPosition", jstr snippetPosition
-                                      "projectFileName", jstr options.ProjectFileName
-                                      "projectSelectionNote",
-                                      (projectSelectionNote |> Option.map jstr |> Option.defaultValue null)
-                                      "optionsSource", jstr optionsSource ]
-                        finally
-                            try
-                                if File.Exists snippetFile then
-                                    File.Delete snippetFile
-                            with _ ->
-                                ()
+                            return completed |> Option.defaultWith (fun () -> blockedSnippet CheckTimedOut)
+                        with busy when boundedCheckWorkFailureIsBusy busy ->
+                            return blockedSnippet (CheckBusy busy.Message)
                 | _ -> return invalid "scope='snippet' requires non-empty 'snippet' text."
 
             // ── file / project / workspace ───────────────────────────────────────
@@ -13287,7 +13488,11 @@ type internal FcsBridge
                                      @ blockingFields (CheckSdkNotFound failure))
                         | SdkPreflight.Proceed ->
                             try
-                                return! runTrustedFileCheck ()
+                                let! completed =
+                                    awaitWithinOverallBudget (fun () ->
+                                        fileCheckAdmission.TryRun(fullPath, runTrustedFileCheck))
+
+                                return completed |> Option.defaultWith (fun () -> blockedTrustedFile CheckTimedOut)
                             with
                             | SdkPreflight.SdkPinUnsatisfiable failure ->
                                 return blockedTrustedFile (CheckSdkNotFound failure)
@@ -13925,8 +14130,8 @@ type internal FcsBridge
         }
 
     // Returns true if the character at `pos` in `line` is inside a string literal
-    // (regular, verbatim @"...", or triple-quoted """...""") OR past a real //
-    // line comment. Conservative: if the line is too tricky to parse, returns
+    // (regular, verbatim @"...", or triple-quoted """...""") or a ``quoted identifier``,
+    // OR past a real // line comment. Conservative: if the line is too tricky to parse, returns
     // true so we refuse to edit rather than risk corruption.
     // Handles:
     //   Regular  "..."  — \" escapes a quote, \\ escapes a backslash.
@@ -13980,6 +14185,15 @@ type internal FcsBridge
                     // else: comment fully closed at i ≤ pos, so pos is in real code
                     // after the closed comment. Fall through: state is back to 0 and
                     // the outer while loop continues scanning from i.
+                elif i + 1 < line.Length && line[i] = '`' && line[i + 1] = '`' then
+                    // ``quoted identifier`` — may contain any word, `private` included.
+                    let closing = line.IndexOf("``", i + 2, StringComparison.Ordinal)
+
+                    if closing < 0 || pos < closing + 2 then
+                        past <- true
+                        i <- line.Length
+                    else
+                        i <- closing + 2
                 elif i + 1 < line.Length && line[i] = '/' && line[i + 1] = '/' then
                     // Line comment starts here; pos is inside it if pos > i.
                     past <- true
@@ -14648,10 +14862,9 @@ type internal FcsBridge
                       projectOptions = None
                       includePrivate = args.includePrivate
                       includeLocal = Some false
-                      // Always request the full per-member output: ProjectOutline does
-                      // its own summaryOnly shaping + memberCounts over these entries,
-                      // so FileOutline's own summary default must NOT pre-collapse them.
-                      summaryOnly = Some false
+                      // An entry filter needs every name and signature. Without one, the
+                      // summary outline has all headers and the full member counts.
+                      summaryOnly = Some(summaryOnly && not filtersActive)
                       maxResults = None }
 
                 let fileOutlineForProject args =
@@ -14689,8 +14902,6 @@ type internal FcsBridge
                     (outline: JsonNode)
                     (postFilterEntries: JsonNode array)
                     =
-                    let filteredEntries = postFilterEntries |> Array.truncate maxResultsPerFile
-
                     // summaryOnly: strip per-member signature detail, keep headers; counts
                     // surface as a top-level memberCounts map per file (issue #82).
                     let containerKinds =
@@ -14706,11 +14917,12 @@ type internal FcsBridge
                     let outlineEntries: JsonNode =
                         if summaryOnly then
                             let topLevel =
-                                filteredEntries
+                                postFilterEntries
                                 |> Array.filter (fun entry ->
                                     match entry["kind"] with
                                     | null -> false
                                     | k -> containerKinds |> Array.contains (k.GetValue<string>()))
+                                |> Array.truncate maxResultsPerFile
 
                             let summaryNodes =
                                 topLevel
@@ -14733,12 +14945,20 @@ type internal FcsBridge
                             // Deep-clone each entry to release ownership from the source
                             // JsonArray returned by FileOutline — a JsonNode may only have
                             // one parent, so re-parenting without cloning throws.
-                            JsonArray(filteredEntries |> Array.map (fun e -> e.DeepClone())) :> JsonNode
+                            JsonArray(
+                                postFilterEntries
+                                |> Array.truncate maxResultsPerFile
+                                |> Array.map (fun e -> e.DeepClone())
+                            )
+                            :> JsonNode
 
-                    // memberCounts: kind → count over the unbounded post-filter set, so the
-                    // map tells the agent how many of each kind the filter actually matched
-                    // — independent of maxResultsPerFile, which only caps the entries array.
+                    // memberCounts: kind → count of everything in the file, or of everything
+                    // the filter matched — independent of maxResultsPerFile, which only caps
+                    // the entries array.
                     let memberCounts =
+                      match outline["memberCounts"] with
+                      | :? JsonObject as fileCounts when not filtersActive -> fileCounts.DeepClone()
+                      | _ ->
                         let counts =
                             postFilterEntries
                             |> Array.choose (fun entry ->
@@ -14973,8 +15193,17 @@ type internal FcsBridge
                         | None -> ()
 
                 // ── Pagination envelope ─────────────────────────────────────────────
+                // Without a filter the page is a fixed slice of the file list, so a file that
+                // could not be outlined uses up its place and the next page is still known.
+                let pageAttempted = not filtersActive && terminalFailure.IsNone
+
                 let rawPaginationFields =
-                    Cursor.paginationFields "files" totalFileCount pageOffset pageSize returnedFileCount
+                    Cursor.paginationFields
+                        "files"
+                        totalFileCount
+                        pageOffset
+                        pageSize
+                        (if pageAttempted then unfilteredPageFiles.Length else returnedFileCount)
 
                 let filesNotStarted =
                     max 0 (filesRequested - filesScanned - filesTimedOut - filesFailed)
@@ -14991,7 +15220,7 @@ type internal FcsBridge
                 let resultSetComplete = operationalComplete && filterDiscoveryComplete
 
                 let paginationFields =
-                    if not resultSetComplete then
+                    if not resultSetComplete && not pageAttempted then
                         rawPaginationFields
                         |> List.filter (fun (name, _) -> name <> "truncated" && name <> "nextCursor")
                         |> fun fields ->
@@ -16162,10 +16391,21 @@ type internal FcsBridge
 
             let returnedCount = entityNodes.Length
 
+            // Declarations that do not compile are absent from the inferred signature.
+            let errorCount =
+                results.Diagnostics
+                |> Array.filter (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
+                |> Array.length
+
+            let missingFiles = options.SourceFiles |> Array.filter (File.Exists >> not)
+            let surfaceComplete = errorCount = 0 && missingFiles.Length = 0
+
             let baseFields =
-                [ "status", jstr "ok"
+                [ "status", jstr (if surfaceComplete then "ok" else "partial")
                   "project", jstr options.ProjectFileName
                   "optionsSource", jstr optionsSource
+                  "errorCount", jint errorCount
+                  "missingFiles", JsonArray(missingFiles |> Array.map jstr) :> JsonNode
                   "includeInternal", jbool includeInternal
                   "namespaceFilter",
                   (match args.namespaceFilter with
@@ -16229,27 +16469,104 @@ type internal FcsBridge
     /// impl but absent from the .fsi are silently hidden from the public surface (the #74
     /// core pain) and land in missingFromSig; .fsi entries with no impl match → staleInSig.
     member this.SignatureStatus(args: FcsSignatureStatusArgs) : Task<JsonNode> =
-        // Collect declared leaf names (val/type/module) from a parsed .fsi signature tree.
+        // Declarations are compared by kind and full source path: a leaf name alone confuses
+        // `A.run` with `B.run`. Source names, not display names, on both sides: an operator
+        // is `op_Addition`, an active pattern `|Even|Odd|`.
         // Defined OUTSIDE `task {}` so the resumable state machine stays statically
         // compilable (FS3511); it closes over no task-local state.
-        let rec collectSigDecls (decls: SynModuleSigDecl list) : (string * string) list =
+        let pathOf (container: string) (name: string) =
+            if container = "" then name else $"{container}.{name}"
+
+        let withArity (name: string) (arity: int) =
+            if arity = 0 then name else $"{name}`{arity}"
+
+        let identPath (container: string) (idents: LongIdent) =
+            idents |> List.fold (fun path ident -> pathOf path ident.idText) container
+
+        let rec collectSigDecls (container: string) (decls: SynModuleSigDecl list) : SignatureEntry list =
             decls
-            |> List.collect (fun d ->
-                match d with
-                | SynModuleSigDecl.Val(valSig = SynValSig(ident = SynIdent(id, _))) -> [ (id.idText, "val") ]
+            |> List.collect (fun decl ->
+                match decl with
+                | SynModuleSigDecl.Val(valSig = SynValSig(ident = SynIdent(id, _))) ->
+                    [ { DeclKind = "val"; SourcePath = pathOf container id.idText; DeclName = id.idText } ]
                 | SynModuleSigDecl.Types(types = types) ->
                     types
-                    |> List.choose (fun (SynTypeDefnSig(typeInfo = SynComponentInfo(longId = lid))) ->
-                        lid |> List.tryLast |> Option.map (fun i -> i.idText, "type"))
-                | SynModuleSigDecl.NestedModule(moduleInfo = SynComponentInfo(longId = lid); moduleDecls = nested) ->
-                    let inner = collectSigDecls nested
+                    |> List.choose (fun typeDefn ->
+                        match typeDefn with
+                        // `type X with member ...` adds members to a type; it declares none.
+                        | SynTypeDefnSig(typeRepr = SynTypeDefnSigRepr.ObjectModel(kind = SynTypeDefnKind.Augmentation _)) ->
+                            None
+                        | SynTypeDefnSig(typeInfo = SynComponentInfo(longId = lid; typeParams = typeParams)) ->
+                            let arity =
+                                typeParams |> Option.map (fun ps -> ps.TyparDecls.Length) |> Option.defaultValue 0
 
-                    match lid |> List.tryLast with
-                    | Some i -> (i.idText, "module") :: inner
-                    | None -> inner
-                // Open / HashDirective / Exception / ModuleAbbrev / NamespaceFragment carry
-                // no module-level surface names to diff against the impl.
+                            lid
+                            |> List.tryLast
+                            |> Option.map (fun id ->
+                                { DeclKind = "type"
+                                  SourcePath = withArity (identPath container lid) arity
+                                  DeclName = id.idText }))
+                | SynModuleSigDecl.Exception(
+                    exnSig = SynExceptionSig(exnRepr = SynExceptionDefnRepr(caseName = SynUnionCase(ident = SynIdent(id, _))))) ->
+                    [ { DeclKind = "exception"; SourcePath = pathOf container id.idText; DeclName = id.idText } ]
+                | SynModuleSigDecl.NestedModule(moduleInfo = SynComponentInfo(longId = lid); moduleDecls = nested) ->
+                    let path = identPath container lid
+
+                    [ for id in List.tryLast lid |> Option.toList do
+                          { DeclKind = "module"; SourcePath = path; DeclName = id.idText }
+                      yield! collectSigDecls path nested ]
+                | SynModuleSigDecl.NamespaceFragment(SynModuleOrNamespaceSig(longId = lid; decls = nested)) ->
+                    collectSigDecls (identPath "" lid) nested
+                // Open / HashDirective / ModuleAbbrev declare nothing to compare.
                 | _ -> [])
+
+        let rec entityPath (entity: FSharpEntity) : string =
+            let container =
+                match entity.DeclaringEntity with
+                | Some parent when parent.IsNamespace -> parent.FullName
+                | Some parent -> entityPath parent
+                | None -> entity.Namespace |> Option.defaultValue ""
+
+            let name =
+                if entity.IsFSharpModule || entity.IsFSharpExceptionDeclaration then
+                    entity.DisplayNameCore
+                else
+                    withArity entity.DisplayNameCore entity.GenericParameters.Count
+
+            pathOf container name
+
+        let entityEntry (entity: FSharpEntity) : SignatureEntry option =
+            try
+                if entity.IsNamespace then
+                    None
+                else
+                    let kind =
+                        if entity.IsFSharpModule then "module"
+                        elif entity.IsFSharpExceptionDeclaration then "exception"
+                        else "type"
+
+                    Some { DeclKind = kind; SourcePath = entityPath entity; DeclName = entity.DisplayName }
+            with _ ->
+                None
+
+        let valueEntry (value: FSharpMemberOrFunctionOrValue) : SignatureEntry option =
+            try
+                match value.DeclaringEntity with
+                | Some container when
+                    container.IsFSharpModule
+                    && value.IsModuleValueOrMember
+                    && not value.IsMember
+                    && not value.IsPropertyGetterMethod
+                    && not value.IsPropertySetterMethod
+                    && not value.IsCompilerGenerated
+                    ->
+                    Some
+                        { DeclKind = "val"
+                          SourcePath = pathOf (entityPath container) value.LogicalName
+                          DeclName = value.DisplayName }
+                | _ -> None
+            with _ ->
+                None
 
         task {
             match ArgsValidation.requireNonBlank "path" args.path with
@@ -16356,6 +16673,9 @@ type internal FcsBridge
                             |> String.concat " | "
 
                         $"type {e.DisplayName} = {cases}"
+                    elif e.IsFSharpExceptionDeclaration then
+                        let fields = e.FSharpFields |> Seq.map (fun f -> fmtType f.FieldType) |> String.concat " * "
+                        if fields = "" then $"exception {e.DisplayName}" else $"exception {e.DisplayName} of {fields}"
                     else
                         $"type {e.DisplayName}"
                 with _ ->
@@ -16374,67 +16694,40 @@ type internal FcsBridge
                 with _ ->
                     []
 
-            // Curated public surface: top-level module values/functions + types, each with
-            // a .fsi-ready preview line. Nested-module members flatten in by leaf name.
+            // Curated public surface: module values/functions, types and exceptions, each with
+            // a .fsi-ready preview line. Members of a type are not compared.
             let publicMembers =
                 definitionUses
                 |> List.choose (fun su ->
                     match su.Symbol with
-                    | :? FSharpMemberOrFunctionOrValue as m ->
-                        let isTopLevelLet =
-                            try
-                                m.IsModuleValueOrMember
-                                && not m.IsMember
-                                && not m.IsPropertyGetterMethod
-                                && not m.IsPropertySetterMethod
-                                && not m.IsCompilerGenerated
-                                && (match m.DeclaringEntity with
-                                    | Some e -> (try e.IsFSharpModule with _ -> false)
-                                    | None -> false)
-                            with _ ->
-                                false
-
-                        if isTopLevelLet && isPublicAcc (memberAccessibilityString m) then
-                            Some
-                                {| name = (try m.DisplayName with _ -> "<unknown>")
-                                   kind = moduleMemberKind m
-                                   preview = valPreview m |}
-                        else
-                            None
-                    | :? FSharpEntity as e ->
-                        let isType = try not e.IsNamespace && not e.IsFSharpModule with _ -> false
-
-                        if isType && isPublicAcc (entityAccessibilityString e) then
-                            Some
-                                {| name = (try e.DisplayName with _ -> "<unknown>")
-                                   kind = entityKindString e
-                                   preview = typePreview e |}
-                        else
-                            None
+                    | :? FSharpMemberOrFunctionOrValue as m when isPublicAcc (memberAccessibilityString m) ->
+                        valueEntry m
+                        |> Option.map (fun entry ->
+                            {| entry = entry
+                               kind = moduleMemberKind m
+                               preview = valPreview m |})
+                    | :? FSharpEntity as e when isPublicAcc (entityAccessibilityString e) ->
+                        entityEntry e
+                        |> Option.filter (fun entry -> entry.DeclKind <> "module")
+                        |> Option.map (fun entry ->
+                            {| entry = entry
+                               kind = (if entry.DeclKind = "exception" then "exception" else entityKindString e)
+                               preview = typePreview e |})
                     // Fields, union cases, and other symbol kinds are surfaced through their
                     // enclosing type, not as standalone signature lines.
                     | _ -> None)
-                |> List.distinctBy (fun m -> m.name, m.kind)
-                |> List.sortBy (fun m -> m.name, m.kind)
+                |> List.distinctBy _.entry
+                |> List.sortBy (fun m -> m.entry.SourcePath, m.kind)
 
-            // implNameSet (used only for stale detection) also carries module names, so a
-            // `module Foo` present in both impl and .fsi is never mis-flagged as stale.
-            let implNameSet =
+            // What a signature entry may refer to. An `internal` declaration can have one too.
+            let implKeys =
                 definitionUses
                 |> List.choose (fun su ->
                     match su.Symbol with
-                    | :? FSharpMemberOrFunctionOrValue as m ->
-                        if isPublicAcc (memberAccessibilityString m) then
-                            Some(try m.DisplayName with _ -> "")
-                        else
-                            None
-                    | :? FSharpEntity as e ->
-                        if isPublicAcc (entityAccessibilityString e) then
-                            Some(try e.DisplayName with _ -> "")
-                        else
-                            None
+                    | :? FSharpMemberOrFunctionOrValue as m when memberAccessibilityString m <> "private" -> valueEntry m
+                    | :? FSharpEntity as e when entityAccessibilityString e <> "private" -> entityEntry e
                     | _ -> None)
-                |> List.filter (fun n -> n <> "")
+                |> List.map _.Key
                 |> Set.ofList
 
             // ── Parse the .fsi (if present) and collect its declared leaf names ────
@@ -16453,7 +16746,8 @@ type internal FcsBridge
                             | ParsedInput.SigFile(ParsedSigFileInput(contents = modules)) ->
                                 return
                                     modules
-                                    |> List.collect (fun (SynModuleOrNamespaceSig(decls = decls)) -> collectSigDecls decls)
+                                    |> List.collect (fun (SynModuleOrNamespaceSig(longId = lid; decls = decls)) ->
+                                        collectSigDecls (identPath "" lid) decls)
                                     |> List.distinct
                             | _ -> return []
                         with _ ->
@@ -16461,13 +16755,13 @@ type internal FcsBridge
                 }
 
             // ── Diff impl surface against the signature ────────────────────────────
-            let sigNameSet = sigDecls |> List.map fst |> Set.ofList
+            let sigKeys = sigDecls |> List.map _.Key |> Set.ofList
 
             let missingFromSig =
-                publicMembers |> List.filter (fun m -> not (sigNameSet.Contains m.name))
+                publicMembers |> List.filter (fun m -> not (sigKeys.Contains m.entry.Key))
 
             let staleInSig =
-                sigDecls |> List.filter (fun (name, _) -> not (implNameSet.Contains name))
+                sigDecls |> List.filter (fun entry -> not (implKeys.Contains entry.Key))
 
             let status =
                 if not hasSignatureFile then "no_signature_file"
@@ -16488,15 +16782,16 @@ type internal FcsBridge
                 else
                     $"{sigFileName} is in sync with the implementation's public surface ({publicMembers.Length} member(s))."
 
-            let memberNode (m: {| name: string; kind: string; preview: string |}) =
+            let memberNode (m: {| entry: SignatureEntry; kind: string; preview: string |}) =
                 jobj
-                    [ "name", jstr m.name
+                    [ "name", jstr m.entry.DeclName
+                      "fullName", jstr m.entry.SourcePath
                       "kind", jstr m.kind
                       "signaturePreview", jstr m.preview ]
                 :> JsonNode
 
-            let staleNode (name: string, kind: string) =
-                jobj [ "name", jstr name; "kind", jstr kind ] :> JsonNode
+            let staleNode (entry: SignatureEntry) =
+                jobj [ "name", jstr entry.DeclName; "fullName", jstr entry.SourcePath; "kind", jstr entry.DeclKind ] :> JsonNode
 
             return
                 jobj
@@ -17158,13 +17453,15 @@ type internal FcsBridge
             | Some target ->
 
             let symbolFilter = args.symbol |> Option.filter (String.IsNullOrWhiteSpace >> not)
+            let declaredProjects = SolutionParsing.discoverProjects target
             let projectsToScan = SolutionParsing.listProjects target
 
             if projectsToScan.Length = 0 then
                 return
                     jobj
                         [ "status", jstr "invalid_args"
-                          "message", jstr $"fcs_check_compile_order could not resolve any .fsproj from: {target}" ]
+                          "message",
+                          jstr $"fcs_check_compile_order has no project to check: {SolutionParsing.noProjectsReason target}" ]
                     :> JsonNode
             else
 
@@ -17190,23 +17487,46 @@ type internal FcsBridge
 
             // Pull the first single-quoted identifier out of an FS0039 message. The
             // compiler emits straight quotes in the invariant culture; tolerate the
-            // typographic pair as well.
+            // typographic pair as well. A quote inside or right after the name is part of
+            // it: 'step'' names `step'`.
             let extractUnresolvedName (message: string) : string option =
+                let isQuote c = c = '\'' || c = '‘' || c = '’'
+                let continuesName c = isQuote c || Char.IsLetterOrDigit c || c = '_'
+
+                let closes index =
+                    isQuote message[index]
+                    && (index + 1 = message.Length || not (continuesName message[index + 1]))
+
                 if isNull message then
                     None
                 else
-                    let quotes = [| '\''; '‘'; '’' |]
-                    let startIdx = message.IndexOfAny quotes
+                    match message |> Seq.tryFindIndex isQuote with
+                    | None -> None
+                    | Some opening ->
+                        seq { opening + 1 .. message.Length - 1 }
+                        |> Seq.tryFind closes
+                        |> Option.filter (fun closing -> closing > opening + 1)
+                        |> Option.map (fun closing -> message.Substring(opening + 1, closing - opening - 1))
 
-                    if startIdx < 0 then
-                        None
-                    else
-                        let endIdx = message.IndexOfAny(quotes, startIdx + 1)
+            // Only these can be what an unresolved bare name refers to. A parameter, a local
+            // or a member that happens to have the same name would give a wrong fix.
+            let isNameableDefinition (symbol: FSharpSymbol) =
+                match symbol with
+                | :? FSharpMemberOrFunctionOrValue as value -> value.IsModuleValueOrMember && not value.IsMember
+                | :? FSharpEntity
+                | :? FSharpUnionCase
+                | :? FSharpField
+                | :? FSharpActivePatternCase -> true
+                | _ -> false
 
-                        if endIdx <= startIdx + 1 then
-                            None
-                        else
-                            Some(message.Substring(startIdx + 1, endIdx - startIdx - 1))
+            let projectsFailed = ResizeArray<JsonNode>()
+
+            let addFailedProject (project: string) (reason: string) =
+                projectsFailed.Add(jobj [ "project", jstr project; "message", jstr reason ])
+
+            for project in declaredProjects do
+                if SolutionParsing.isMissing project then
+                    addFailedProject (SolutionParsing.projectPath project) "The project file does not exist."
 
             let problems = ResizeArray<JsonNode>()
             let mutable projectsScanned = 0
@@ -17214,7 +17534,6 @@ type internal FcsBridge
             for fsproj in projectsToScan do
                 try
                     let! options, _ = this.ResolveFsprojOptions fsproj
-                    projectsScanned <- projectsScanned + 1
 
                     // <Compile> order: SourceFiles array index = compile index.
                     let fileIndex =
@@ -17225,8 +17544,9 @@ type internal FcsBridge
                     let usesKey = analysisSnapshotKey options
 
                     let! allUses, diagnostics = this.ProjectSweepUses(usesKey, options, 120000)
+                    projectsScanned <- projectsScanned + 1
 
-                    // Index every IN-PROJECT definition by DisplayName → (file, declStartLine,
+                    // Index every IN-PROJECT definition by name → (file, declStartLine,
                     // compileIndex). An out-of-order use resolves to its definition by name;
                     // we match the unresolved FS0039 name against these. Only the declaration's
                     // line is retained (not the `range` struct) so later filtering/sorting never
@@ -17237,7 +17557,7 @@ type internal FcsBridge
                         )
 
                     for u in allUses do
-                        if u.IsFromDefinition then
+                        if u.IsFromDefinition && isNameableDefinition u.Symbol then
                             match u.Symbol.DeclarationLocation with
                             | Some r ->
                                 let f = normalizePath r.FileName
@@ -17245,7 +17565,7 @@ type internal FcsBridge
 
                                 match fileIndex.TryGetValue f with
                                 | true, idx ->
-                                    let name = u.Symbol.DisplayName
+                                    let name = u.Symbol.DisplayNameCore // no ``backticks``
 
                                     if not (String.IsNullOrEmpty name) then
                                         match defsByName.TryGetValue name with
@@ -17310,8 +17630,12 @@ type internal FcsBridge
                                                                 "lineText", jstr (lineTextAt useFile useStartLine) ]
                                                           :> JsonNode
                                                           "fix",
-                                                          jstr
-                                                              $"definition compiles after use — move {defBase} before {useBase} in <Compile> order, or move the definition" ]
+                                                          jstr (
+                                                              if defIdx = useIdx then
+                                                                  $"definition is below its use in {useBase} — move the definition above the use"
+                                                              else
+                                                                  $"definition compiles after use — move {defBase} before {useBase} in <Compile> order, or move the definition"
+                                                          ) ]
                                                     :> JsonNode
 
                                                 problems.Add problem
@@ -17319,13 +17643,19 @@ type internal FcsBridge
                                     | _ -> () // name not defined in this project → missing open / genuinely absent
                                 | _ -> ()
                             | _ -> ()
-                with _ ->
-                    () // a project that fails to resolve is skipped; keep scanning the rest
+                with ex ->
+                    addFailedProject fsproj ex.Message // keep scanning the rest
+
+            let status =
+                if projectsFailed.Count = 0 then "succeeded"
+                elif projectsScanned > 0 then "partial"
+                else "error"
 
             return
                 jobj
-                    [ "status", jstr "succeeded"
+                    [ "status", jstr status
                       "projectsScanned", jint projectsScanned
+                      "projectsFailed", JsonArray(projectsFailed.ToArray()) :> JsonNode
                       "compileOrderProblems", JsonArray(problems.ToArray()) :> JsonNode
                       "problemCount", jint problems.Count ]
                 :> JsonNode
@@ -17666,7 +17996,13 @@ type internal FcsBridge
                     | n -> n.DeepClone()
 
                 compileOrderNode <-
-                    Some(jobj [ "problemCount", jint compileProblemCount; "problems", problemsClone ] :> JsonNode)
+                    Some(
+                        jobj
+                            [ "status", (readStr co "status" |> Option.map jstr |> Option.defaultValue null)
+                              "problemCount", jint compileProblemCount
+                              "problems", problemsClone ]
+                        :> JsonNode
+                    )
 
             // ── Public-API breaking surface (kind=signature|delete) ──────────────────
             let wantApi = kindResolved = "signature" || kindResolved = "delete"
@@ -18033,7 +18369,7 @@ type internal FcsBridge
                 return
                     jobj
                         [ "status", jstr "invalid_args"
-                          "message", jstr $"fcs_create_file_plan could not resolve any .fsproj from: {target}" ]
+                          "message", jstr $"fcs_create_file_plan has no project to plan for: {SolutionParsing.noProjectsReason target}" ]
                     :> JsonNode
             else
 
@@ -18108,12 +18444,15 @@ type internal FcsBridge
         // in the .fsproj the agent will edit, so plan against the USER-VISIBLE compile set:
         // the recommended index, sibling files and namespace inference must mirror what the
         // .fsproj actually lists, not FCS's augmented view.
+        // Judged below the project directory: the checkout itself may sit under a `bin`.
         let underObjOrBin (p: string) =
-            let np = p.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
-            let sep = string Path.DirectorySeparatorChar
+            let relative = Path.GetRelativePath(Path.GetDirectoryName(normalizePath chosenFsproj), p)
 
-            np.Contains($"{sep}obj{sep}", StringComparison.OrdinalIgnoreCase)
-            || np.Contains($"{sep}bin{sep}", StringComparison.OrdinalIgnoreCase)
+            (Path.GetDirectoryName relative)
+                .Split([| Path.DirectorySeparatorChar; Path.AltDirectorySeparatorChar |])
+            |> Array.exists (fun segment ->
+                segment.Equals("obj", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("bin", StringComparison.OrdinalIgnoreCase))
 
         let isUserVisible (p: string) =
             not (underObjOrBin p || isGeneratedFile p || isAssemblyInfoFile p || isDesignerFile p)
@@ -18424,6 +18763,8 @@ type internal FcsBridge
             let pathArg = args.path |> Option.filter (String.IsNullOrWhiteSpace >> not)
             let projectArg = args.projectPath |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
+            let readFailures = ResizeArray<string * string>()
+
             // (mode, scannable files, compiled files that do not exist on disk)
             let filesResult: Result<string * string list * string list, JsonNode> =
                 match pathArg with
@@ -18445,35 +18786,42 @@ type internal FcsBridge
                     | Some projectPath ->
                         let fullProject = normalizePath projectPath
 
-                        if not (File.Exists fullProject) then
+                        match SolutionParsing.discoverProjects fullProject with
+                        | [||] ->
                             Error(
                                 jobj
                                     [ "status", jstr "invalid_args"
-                                      "message", jstr $"fcs_review_scan: project file does not exist: %s{fullProject}" ]
+                                      "message",
+                                      jstr $"fcs_review_scan has nothing to scan: {SolutionParsing.noProjectsReason fullProject}" ]
                                 :> JsonNode
                             )
-                        else
-                            match tryReadProject fullProject with
-                            | Error reason ->
-                                Error(
-                                    jobj
-                                        [ "status", jstr "error"
-                                          "message", jstr $"fcs_review_scan: project file cannot be read: %s{reason}" ]
-                                    :> JsonNode
-                                )
-                            | Ok doc ->
-                                let workspaceRoot = Path.GetDirectoryName fullProject
+                        | projects ->
+                            // A project that cannot be read is reported like a missing file:
+                            // its sources were not scanned.
+                            let unreadable = ResizeArray<string>()
 
-                                let resolved, unresolved =
-                                    filterProjectFiles workspaceRoot (defaultFilterOptions Review) (compileFiles fullProject doc)
-                                    |> fun result ->
-                                        result.Included
-                                        |> List.map (fun f -> f.Path)
-                                        |> List.distinct
-                                        |> List.sort
-                                        |> List.partition File.Exists
+                            let sources =
+                                projects
+                                |> Array.toList
+                                |> List.collect (fun project ->
+                                    let projectFile = SolutionParsing.projectPath project
 
-                                Ok("project", resolved, unresolved)
+                                    match tryReadProject projectFile with
+                                    | Error reason ->
+                                        unreadable.Add(projectFile)
+                                        readFailures.Add(projectFile, reason)
+                                        []
+                                    | Ok doc ->
+                                        let filtered =
+                                            filterProjectFiles
+                                                (Path.GetDirectoryName projectFile)
+                                                (defaultFilterOptions Review)
+                                                (compileFiles projectFile doc)
+
+                                        filtered.Included |> List.map _.Path)
+
+                            let resolved, unresolved = sources |> List.distinct |> List.sort |> List.partition File.Exists
+                            Ok("project", resolved, List.ofSeq unreadable @ unresolved)
 
             match filesResult with
             | Error err -> return err
@@ -18482,6 +18830,10 @@ type internal FcsBridge
             // ── Parse each file (parse-only) and collect candidates ──────────────
             let scanned = ResizeArray<string>()
             let parseErrors = ResizeArray<JsonNode>()
+
+            for file, reason in readFailures do
+                parseErrors.Add(jobj [ "file", jstr file; "message", jstr reason ])
+
             // (category, file, sortLine, sortColumn, node) — node pre-built, the rest for ordering + counting.
             let collected = ResizeArray<string * string * int * int * JsonNode>()
 
@@ -18496,6 +18848,17 @@ type internal FcsBridge
 
                     let! parseResults = checker.ParseFile(file, sourceText, parsingOptions) |> asTask
                     scanned.Add file
+
+                    // After a syntax error the tree covers only part of the file.
+                    parseResults.Diagnostics
+                    |> Array.tryFind (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
+                    |> Option.iter (fun diagnostic ->
+                        parseErrors.Add(
+                            jobj
+                                [ "file", jstr file
+                                  "line", jint diagnostic.StartLine
+                                  "message", jstr diagnostic.Message ]
+                        ))
 
                     let lines = source.Replace("\r\n", "\n").Split('\n')
 
@@ -18542,14 +18905,15 @@ type internal FcsBridge
                 jobj [ "total", jint total; "returned", jint pageNodes.Length; "byCategory", byCategory ]
                 :> JsonNode
 
-            // A review scan must never claim coverage it did not achieve: any IN-SCOPE
-            // compiled file missing on disk downgrades the verdict to `partial` (#160).
+            // A review scan must never claim coverage it did not achieve: a file that did not
+            // parse, or any IN-SCOPE compiled file missing on disk, downgrades the verdict to `partial` (#160).
             // Filter-excluded entries (generated, obj/bin, tests) are deliberately NOT
             // counted — their absence is expected pre-build in this parse-only mode;
             // full-list hygiene is project_health.missingFiles' job.
             return
                 jobj
-                    [ "status", jstr (if List.isEmpty unresolvedFiles then "succeeded" else "partial")
+                    [ "status",
+                      jstr (if List.isEmpty unresolvedFiles && parseErrors.Count = 0 then "succeeded" else "partial")
                       "mode", jstr mode
                       "scanned", JsonArray(scanned.ToArray() |> Array.map jstr) :> JsonNode
                       "unresolvedFiles", JsonArray(unresolvedFiles |> List.map jstr |> List.toArray) :> JsonNode

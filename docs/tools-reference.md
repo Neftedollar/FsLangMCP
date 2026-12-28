@@ -436,7 +436,7 @@ not supply diagnostics proven current for that buffer, not that there are no fix
 
 ### `fcs_check_compile_order`
 
-**Purpose:** Detect when FS0039 "not defined" is a compile-order problem — a symbol used in a file that appears *before* the defining file in `<Compile>` order. Returns `{ symbol, definedIn, usedIn, fix }`.
+**Purpose:** Detect when FS0039 "not defined" is a compile-order problem — a symbol used in a file that appears *before* the defining file in `<Compile>` order. Returns `{ symbol, definedIn, usedIn, fix }`. Only module-level definitions are considered, not parameters, locals or members with the same name. `projectsFailed` lists projects that could not be checked; `status` is then `partial`, or `error` when no project was checked.
 
 **Key args:**
 - `projectPath` — optional after `set_project`
@@ -575,13 +575,13 @@ classified. For test references, also inspect `fcs_tests_for_symbol` and its cov
 **Purpose:** Scan source for AST-level review candidates — interesting spots to eyeball, not a linter. Categories: `match_wildcard`, `try_with`, `raise_or_failwith`, `mutable_binding`, `blocking_call`, `cast_or_box`, `reflection`, `large_function`.
 
 **Key args:**
-- `path` — one file, OR `projectPath` — whole project (falls back to `set_project`)
+- `path` — one file, OR `projectPath` — a project, solution or directory (falls back to `set_project`)
 - `categories` — narrow to specific categories
 - `maxResults` — cap output
 
 **Use when:** Code review or audit passes. Parse-only, writes nothing.
 
-**Coverage honesty:** in project mode, in-scope compiled files that cannot be found on disk are listed in `unresolvedFiles` and downgrade `status` from `succeeded` to `partial` — never trust a scan's coverage without checking `status` and `scanned`. Filter-excluded entries (generated, obj/bin, tests) are not counted: their absence is expected pre-build; use `project_health` (`files.missingFiles`) for unfiltered fsproj hygiene.
+**Coverage honesty:** a file with a syntax error is listed in `parseErrors` (its candidates may be incomplete), and in project mode in-scope compiled files and solution members that cannot be found or read are listed in `unresolvedFiles`. Either downgrades `status` from `succeeded` to `partial` — never trust a scan's coverage without checking `status` and `scanned`. Filter-excluded entries (generated, obj/bin, tests) are not counted: their absence is expected pre-build; use `project_health` (`files.missingFiles`) for unfiltered fsproj hygiene.
 
 ---
 
@@ -597,6 +597,8 @@ classified. For test references, also inspect `fcs_tests_for_symbol` and its cov
 
 **Use when:** API-stability diffs, breaking-change detection, or generating a changelog. Prefer over `fcs_project_outline` for API work.
 
+**Completeness:** `status` is `partial` instead of `ok` when the project has compile errors (`errorCount`) or missing source files (`missingFiles`). Declarations that do not compile are absent, so do not diff such a snapshot.
+
 **Page budget:** a page also closes on a shared response-size budget, not `maxResults` alone —
 API-dense types (long member lists) can cross it before the count cap does. `truncatedByBudget:
 true` flags a budget-close specifically; either close reason adds a `hint` naming
@@ -607,7 +609,7 @@ true` flags a budget-close specifically; either close reason adds a `hint` namin
 
 ### `fcs_signature_status`
 
-**Purpose:** Report `.fsi`-vs-impl drift for one `.fs` file: members public in the impl but missing from the `.fsi` (`missingFromSig`) and `.fsi` entries with no impl match (`staleInSig`), each with a signature preview.
+**Purpose:** Report `.fsi`-vs-impl drift for one `.fs` file: members public in the impl but missing from the `.fsi` (`missingFromSig`) and `.fsi` entries with no impl match (`staleInSig`), each with a `fullName`; missing ones also have a signature preview. Module values and functions, types, exceptions and modules are compared by full name. Members of a type are not compared.
 
 **Key args:**
 - `path` (required) — the `.fs` implementation file

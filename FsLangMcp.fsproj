@@ -37,6 +37,7 @@
     <Compile Include="LspBridge.fs" />
     <Compile Include="MetadataAccessibility.fs" />
     <Compile Include="FindInventory.fs" />
+    <Compile Include="SyntaxTree.fs" />
     <Compile Include="ConstructorDiagnostics.fs" />
     <Compile Include="CheckDiagnostics.fs" />
     <Compile Include="ScriptChecking.fs" />

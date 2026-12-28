@@ -2,7 +2,10 @@ module FsLangMcp.McpHost
 
 open System
 open System.Collections.Generic
+open System.Diagnostics
+open System.IO
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open FsMcp.Core
 open FsMcp.Core.Validation
@@ -116,6 +119,74 @@ let private createSdkTool (definition: ToolDefinition) =
         )
     )
 
+/// Compiler work cannot be cancelled, and it can outlive its request by minutes. Once the
+/// server is asked to stop, no client is left to answer, so do not wait for that work.
+// Shorter than the two seconds MCP clients commonly wait between SIGTERM and SIGKILL, so the
+// child processes are stopped as well.
+let internal shutdownGrace = TimeSpan.FromSeconds 1.5
+
+let internal exitAfterGrace (grace: TimeSpan) (exit: unit -> unit) =
+    // A dedicated thread: abandoned work may occupy the whole thread pool.
+    let watchdog =
+        Thread(
+            (fun () ->
+                Thread.Sleep grace
+                exit ()),
+            IsBackground = true,
+            Name = "fslangmcp-shutdown"
+        )
+
+    watchdog.Start()
+
+let private forceExit () =
+    Console.Error.WriteLine("Shutting down without waiting for unfinished compiler work.")
+    FsLangMcp.ProcessRunner.terminateLiveChildren ()
+    // Not Environment.Exit: it can wait for the same unfinished work.
+    Process.GetCurrentProcess().Kill()
+
+/// Standard input that reports its end, which is how an MCP client disconnects. The SDK
+/// stops answering at that point but waits for running requests before it stops the host.
+type internal ClientInput(inner: Stream, onEnd: unit -> unit) =
+    inherit Stream()
+
+    let mutable ended = 0
+
+    let observe count =
+        if count = 0 && Interlocked.Exchange(&ended, 1) = 0 then
+            onEnd ()
+
+        count
+
+    override _.CanRead = true
+    override _.CanSeek = false
+    override _.CanWrite = false
+    override _.Length = raise (NotSupportedException())
+
+    override _.Position
+        with get () = raise (NotSupportedException())
+        and set _ = raise (NotSupportedException())
+
+    override _.Flush() = ()
+    override _.Seek(_, _) = raise (NotSupportedException())
+    override _.SetLength _ = raise (NotSupportedException())
+    override _.Write(_: byte array, _: int, _: int) : unit = raise (NotSupportedException())
+
+    override _.Read(buffer: byte array, offset: int, count: int) =
+        let read = inner.Read(buffer, offset, count)
+        if count = 0 then read else observe read
+
+    // WaitAsync: a pending console read does not react to cancellation on every platform.
+    override this.ReadAsync(buffer: byte array, offset: int, count: int, cancellationToken: CancellationToken) =
+        this.ReadAsync(Memory(buffer, offset, count), cancellationToken).AsTask()
+
+    override _.ReadAsync(buffer: Memory<byte>, cancellationToken: CancellationToken) =
+        ValueTask<int>(
+            task {
+                let! read = inner.ReadAsync(buffer, cancellationToken).AsTask().WaitAsync(cancellationToken)
+                return if buffer.IsEmpty then read else observe read
+            }
+        )
+
 let runToolOnly (serverInfoVersion: string) (config: ServerConfig) : Task<unit> =
     task {
         if String.IsNullOrWhiteSpace(serverInfoVersion) then
@@ -151,10 +222,22 @@ let runToolOnly (serverInfoVersion: string) (config: ServerConfig) : Task<unit> 
                     ))
 
         let mcpBuilder = hostBuilder.Services.AddMcpServer(configureOptions)
-        mcpBuilder.WithStdioServerTransport() |> ignore
+
+        let input =
+            new ClientInput(Console.OpenStandardInput(), fun () -> exitAfterGrace shutdownGrace forceExit)
+
+        mcpBuilder.WithStreamServerTransport(input, new BufferedStream(Console.OpenStandardOutput()))
+        |> ignore
+
         mcpBuilder.WithTools(config.Tools |> List.map createSdkTool :> IEnumerable<McpServerTool>)
         |> ignore
 
         use host = hostBuilder.Build()
+
+        // SIGTERM and SIGINT.
+        host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(fun () ->
+            exitAfterGrace shutdownGrace forceExit)
+        |> ignore
+
         do! host.RunAsync()
     }

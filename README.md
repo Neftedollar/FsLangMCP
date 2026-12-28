@@ -97,6 +97,24 @@ counts projects that the solution declares but that do not exist on disk; each h
 compile the requested `path`. For a snippet checked against a solution without a `path`,
 `projectSelectionNote` says which project was used.
 
+`fcs_tests_for_symbol` reports `complete: false` when a solution member is missing or a
+test project has compile errors; `coverage.projectsMissing` and
+`coverage.projectsWithErrors` count them. `find` with file scope reports
+`path_not_in_project` when the project does not compile that file.
+
+These tools answer `status: "partial"` when they could not cover everything:
+
+| Tool | `partial` means |
+|------|-----------------|
+| `fcs_review_scan` | a file did not parse (`parseErrors`), or a file or project is missing or unreadable (`unresolvedFiles`) |
+| `fcs_check_compile_order` | some projects could not be checked (`projectsFailed`); `error` when none could |
+| `fcs_public_api` | the project has compile errors (`errorCount`) or missing sources (`missingFiles`), so declarations may be absent |
+| `fcs_project_outline` | see `coverage`; without a filter, `nextCursor` still continues after a file that failed |
+
+`fcs_signature_status` rows have `fullName`, and declarations are matched by kind and full
+name. Members of a type are not compared. In `project_health`, `lastBuildSucceeded` is
+`null` when a source or the project file is newer than the built assembly.
+
 When only a file is given, the server uses the nearest project that lists that file, or
 that may include it through a glob or import. It does not evaluate a project that does
 not list the file.
@@ -422,6 +440,11 @@ replacement, but documenting the risk does not remove the vulnerabilities.
   dependency checks before they enter the supported set.
 - Load only projects you trust. Use an isolated environment for untrusted code;
   do not treat the MCP server or its child processes as a security boundary.
+  Reading a project evaluates it with MSBuild, which can run code from the project and
+  its imports. For a directory or solution this covers every member: `project_health`
+  with `workspacePath` evaluates each `.fsproj` below that directory.
+- FsLangMCP starts its own tools from `PATH` only. FSAC starts `dotnet` itself when it
+  formats code, and .NET looks in the current directory (the workspace root) first.
 
 Treat this as a documented dependency risk, not an advisory-free toolchain. If
 your security policy disallows these dependencies, do not use the affected

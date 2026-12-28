@@ -235,7 +235,7 @@ Environment variable fallbacks and limits:
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `FSAC_COMMAND` | `fsautocomplete` | FSAC executable |
-| `FSAC_ARGS` | empty | Extra FSAC arguments |
+| `FSAC_ARGS` | empty | Extra FSAC arguments, separated by spaces; quote a value that contains spaces |
 | `FSA_PROJECT_PATH` | unset | Pre-load this project/workspace through the same pipeline as `--project` |
 | `FSLANGMCP_MAX_CONCURRENT_FCS` | `2` | Maximum concurrent FCS tool calls |
 | `FSLANGMCP_LSP_STARTUP_TIMEOUT_MS` | `60000` | `initialize` / `workspaceLoad` RPC timeout |

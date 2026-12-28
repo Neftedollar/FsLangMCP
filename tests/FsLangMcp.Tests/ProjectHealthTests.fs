@@ -1334,6 +1334,26 @@ let ``project_health reports binaryOutputPath when matching dll exists under bin
         if Directory.Exists root then Directory.Delete(root, true)
 
 [<Fact>]
+let ``project_health does not call the last build successful when a source is newer`` () =
+    let root = Path.Combine(Path.GetTempPath(), $"fslangmcp_oldbin_{System.Guid.NewGuid():N}")
+
+    try
+        let projectPath = writeNonTestProject root
+        let artifactDir = Path.Combine(root, "bin", "Release", "net10.0")
+        Directory.CreateDirectory(artifactDir) |> ignore
+        let dllPath = Path.Combine(artifactDir, "Library.dll")
+        File.WriteAllBytes(dllPath, [||])
+        File.SetLastWriteTimeUtc(dllPath, System.DateTime.UtcNow.AddHours -1.0)
+
+        let result = report (healthArgs projectPath (Some root)) (readySnapshot projectPath root)
+        let proj = result["project"]
+
+        Assert.Null(proj["lastBuildSucceeded"])
+        Assert.Equal(dllPath, proj["binaryOutputPath"].GetValue<string>())
+    finally
+        if Directory.Exists root then Directory.Delete(root, true)
+
+[<Fact>]
 let ``project_health new fields present on success path for any project`` () =
     // Verifies that every successful project_health response includes the test/build fields.
     let runId = System.Guid.NewGuid().ToString("N")
