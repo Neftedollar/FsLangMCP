@@ -125,6 +125,12 @@
           "Nacara.Theme.Docs": "1.0.0-beta.2"
         }
       },
+      "YamlDotNet": {
+        "type": "Direct",
+        "requested": "[18.1.2, 18.1.2]",
+        "resolved": "18.1.2",
+        "contentHash": "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w=="
+      },
       "Feliz.ViewEngine": {
         "type": "Transitive",
         "resolved": "1.0.3",
@@ -174,11 +180,6 @@
         "type": "Transitive",
         "resolved": "1.21.15",
         "contentHash": "Vxwg0EjbM/gmILPtzfmzlf0MDu9a17OQb8b57oTgoHoRsZNHWIFQFa00Izcvuam3Hbw2eH272TfczDRHSXgSlA=="
-      },
-      "YamlDotNet": {
-        "type": "Transitive",
-        "resolved": "18.1.0",
-        "contentHash": "5K+9KFg2TdTl7VXv88Qzi/0lqK6JFoNP3lRuImPYGRV7K/QYklDyTrj4+A+KAki1JsQi6qKY+hDyY7d6WRqjrw=="
       }
     }
   }

@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tests and CI
+
+- The documentation site builds with YamlDotNet 18.1.2. Version 18.1.0 has a known
+  high-severity vulnerability (GHSA-r5w3-c3gf-w53h), which made its restore fail.
+- CI jobs use a read-only repository token, and checks also run on pull requests
+  that target another pull request's branch.
+
 ## [1.0.2] - 2026-12-16
 
 ### Documentation
