@@ -350,6 +350,7 @@ type CheckArgs =
       scope: string option
       /// Single F# source file. A .fsx path selects script scope (also with scope=file),
       /// resolving its own SDK references, #r "nuget:" and relative #load without execution.
+      /// With scope=project or a snippet it selects the project that lists this file.
       path: string option
       /// Inline F# source to type-check against the project's references. Implies
       /// scope=snippet. (Consistent rename of fcs_validate_snippet's `content`.)
@@ -378,6 +379,7 @@ type CheckArgs =
       /// A separate 60,000-character production-JSON budget can reduce locations/rows further.
       maxDiagnostics: int option
       /// .fsproj / .sln / .slnx context. Falls back to active set_project.
+      /// scope=project needs a single project: pass a .fsproj, or `path` to pick a solution member.
       projectPath: string option
       /// Timeout in milliseconds for the project/workspace type-check. Default 60000.
       timeoutMs: int option }
