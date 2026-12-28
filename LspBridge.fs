@@ -639,6 +639,12 @@ module internal LspResponseShape =
     /// Translates a glob pattern to a regex body (no anchors). POSIX/gitignore
     /// segment semantics — see fileMatchesGlob for the user-facing spec.
     let internal globToRegex (pattern: string) : string =
+        // Consecutive `**` segments mean the same as one.
+        let rec collapse (value: string) =
+            let shorter = value.Replace("**/**", "**")
+            if shorter.Length = value.Length then value else collapse shorter
+
+        let pattern = collapse pattern
         let sb = System.Text.StringBuilder()
         let mutable i = 0
         let len = pattern.Length
@@ -1331,6 +1337,109 @@ module internal CodeActionRequest =
 
 // ─── FsAutoCompleteBridge ──────────────────────────────────────────────────────
 
+/// Applies LSP text edits to a document.
+module internal TextEdits =
+    let apply (text: string) (edits: JsonArray) =
+        // Sort edits in reverse order (bottom to top) to preserve positions
+        let getRangeStart (e: JsonNode) =
+            let r = e["range"]
+            let s = r["start"]
+            s["line"].GetValue<int>(), s["character"].GetValue<int>()
+
+        let sortedEdits =
+            edits
+            |> Seq.cast<JsonNode>
+            |> Seq.sortByDescending (fun e ->
+                let sl, sc = getRangeStart e
+                sl, sc)
+            |> Seq.toArray
+
+        let lines = text.Split('\n') |> Array.map (fun l -> l.TrimEnd('\r'))
+
+        let applyEdit (linesArr: string array) (edit: JsonNode) =
+            let range = edit["range"]
+            let startPos = range["start"]
+            let endPos = range["end"]
+            let startLine = startPos["line"].GetValue<int>()
+            let startChar = startPos["character"].GetValue<int>()
+            let endLine = endPos["line"].GetValue<int>()
+            let endChar = endPos["character"].GetValue<int>()
+            let newText = edit["newText"].GetValue<string>()
+
+            let before =
+                if startLine < linesArr.Length && startChar > 0 then
+                    linesArr[startLine][.. startChar - 1]
+                else
+                    ""
+
+            let after =
+                if endLine < linesArr.Length then
+                    let endLineText = linesArr[endLine]
+
+                    if endChar < endLineText.Length then
+                        endLineText[endChar..]
+                    else
+                        ""
+                else
+                    ""
+
+            let replacement = before + newText + after
+            let replacementLines = replacement.Split('\n')
+
+            let result = System.Collections.Generic.List<string>()
+
+            for i in 0 .. startLine - 1 do
+                result.Add(linesArr[i])
+
+            for l in replacementLines do
+                result.Add(l)
+
+            for i in endLine + 1 .. linesArr.Length - 1 do
+                result.Add(linesArr[i])
+
+            result.ToArray()
+
+        let mutable currentLines = lines
+
+        for edit in sortedEdits do
+            currentLines <- applyEdit currentLines edit
+
+        // Edits use bare LF; keep the line ending that the document mostly uses.
+        let crlf = text.Split("\r\n").Length - 1
+        let bareLf = lines.Length - 1 - crlf
+        let lineEnding = if crlf > bareLf then "\r\n" else "\n"
+        currentLines |> Array.map _.TrimEnd('\r') |> String.concat lineEnding
+
+/// Splits a command line on spaces. Single or double quotes keep a value with spaces
+/// together. They open only at the start of a value, so `/home/o'brien` stays as it is;
+/// a backslash is an ordinary character, as in a Windows path.
+let internal splitArguments (raw: string) : string list =
+    let arguments = ResizeArray<string>()
+    let current = System.Text.StringBuilder()
+    let mutable quote = None
+    let mutable started = false
+
+    for c in raw do
+        match quote with
+        | Some q when c = q -> quote <- None
+        | Some _ -> current.Append c |> ignore
+        | None when (c = '"' || c = '\'') && (not started || current.Length > 0 && current[current.Length - 1] = '=') ->
+            quote <- Some c
+            started <- true
+        | None when Char.IsWhiteSpace c ->
+            if started then
+                arguments.Add(current.ToString())
+                current.Clear() |> ignore
+                started <- false
+        | None ->
+            current.Append c |> ignore
+            started <- true
+
+    if started then
+        arguments.Add(current.ToString())
+
+    List.ofSeq arguments
+
 type internal FsAutoCompleteBridge
     (
         ?startupTimeoutOverride: TimeSpan,
@@ -1568,10 +1677,7 @@ type internal FsAutoCompleteBridge
         }
 
     let parseArgs (raw: string option) =
-        raw
-        |> Option.defaultValue ""
-        |> fun value -> value.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-        |> Array.toList
+        raw |> Option.defaultValue "" |> splitArguments
 
     let resolveWorkspaceFromProjectPath (projectOrDirPath: string) =
         let full = Path.GetFullPath(projectOrDirPath)
@@ -3329,77 +3435,9 @@ type internal FsAutoCompleteBridge
                 let! editsToken =
                     this.InvokeLiveUnsafe(jsonRpc, "textDocument/formatting", formatParams)
 
-                // Apply text edits to produce formatted result
-                let applyEdits (text: string) (edits: JsonArray) =
-                    // Sort edits in reverse order (bottom to top) to preserve positions
-                    let getRangeStart (e: JsonNode) =
-                        let r = e["range"]
-                        let s = r["start"]
-                        s["line"].GetValue<int>(), s["character"].GetValue<int>()
-
-                    let sortedEdits =
-                        edits
-                        |> Seq.cast<JsonNode>
-                        |> Seq.sortByDescending (fun e ->
-                            let sl, sc = getRangeStart e
-                            sl, sc)
-                        |> Seq.toArray
-
-                    let lines = text.Split('\n') |> Array.map (fun l -> l.TrimEnd('\r'))
-
-                    let applyEdit (linesArr: string array) (edit: JsonNode) =
-                        let range = edit["range"]
-                        let startPos = range["start"]
-                        let endPos = range["end"]
-                        let startLine = startPos["line"].GetValue<int>()
-                        let startChar = startPos["character"].GetValue<int>()
-                        let endLine = endPos["line"].GetValue<int>()
-                        let endChar = endPos["character"].GetValue<int>()
-                        let newText = edit["newText"].GetValue<string>()
-
-                        let before =
-                            if startLine < linesArr.Length && startChar > 0 then
-                                linesArr[startLine][.. startChar - 1]
-                            else
-                                ""
-
-                        let after =
-                            if endLine < linesArr.Length then
-                                let endLineText = linesArr[endLine]
-
-                                if endChar < endLineText.Length then
-                                    endLineText[endChar..]
-                                else
-                                    ""
-                            else
-                                ""
-
-                        let replacement = before + newText + after
-                        let replacementLines = replacement.Split('\n')
-
-                        let result = System.Collections.Generic.List<string>()
-
-                        for i in 0 .. startLine - 1 do
-                            result.Add(linesArr[i])
-
-                        for l in replacementLines do
-                            result.Add(l)
-
-                        for i in endLine + 1 .. linesArr.Length - 1 do
-                            result.Add(linesArr[i])
-
-                        result.ToArray()
-
-                    let mutable currentLines = lines
-
-                    for edit in sortedEdits do
-                        currentLines <- applyEdit currentLines edit
-
-                    String.concat "\n" currentLines
-
                 let formatted =
                     match editsToken with
-                    | :? JsonArray as edits when edits.Count > 0 -> applyEdits originalText edits
+                    | :? JsonArray as edits when edits.Count > 0 -> TextEdits.apply originalText edits
                     | _ -> originalText
 
                 return

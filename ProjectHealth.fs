@@ -387,10 +387,22 @@ let private testProjectInfo (snapshot: EvaluatedProjectSnapshot) : JsonNode =
 
     let latestArtifact = findLatestBuildArtifact projectDir assemblyBasename
 
+    // A failed build leaves the previous assembly in place, so an assembly older than the
+    // project's inputs says nothing about the last build.
     let lastBuildSucceeded : JsonNode =
+        let newerThan (artifact: DateTime) (path: string) =
+            File.Exists path && File.GetLastWriteTimeUtc path > artifact
+
         match latestArtifact with
-        | Some _ -> JsonValue.Create(true)
-        | None   -> null
+        | Some artifact ->
+            let builtAt = File.GetLastWriteTimeUtc artifact.Path
+            let inputs = snapshot.ProjectPath :: (snapshot.Files |> List.map _.Path)
+
+            if inputs |> List.exists (newerThan builtAt) then
+                null
+            else
+                JsonValue.Create(true)
+        | None -> null
 
     let lastBuildAt : JsonNode =
         match latestArtifact with
