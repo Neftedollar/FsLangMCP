@@ -155,7 +155,7 @@ let private collect
                         candidates.Add(key diagnostic, resolution))
 
     ((), parseTree)
-    ||> ParsedInput.fold (fun () _path node ->
+    ||> SyntaxTree.fold (fun () _path node ->
         match node with
         | SyntaxNode.SynExpr(SynExpr.App(funcExpr = func; argExpr = argument; range = callRange)) ->
             let identifierRange = calleeRange func

@@ -74,7 +74,7 @@ let private parseProjInfoOutput (path: string) (exitCode: int) (stdout: string) 
               "optionsCount", jint otherOptions.Length ]
         :> JsonNode
 
-let private runProjInfoAsync (path: string) : Task<JsonNode> =
+let private runProjInfoAsync (cancellationToken: CancellationToken) (path: string) : Task<JsonNode> =
     task {
         InstallationHealth.ensureCurrent ()
 
@@ -99,7 +99,7 @@ let private runProjInfoAsync (path: string) : Task<JsonNode> =
                     "proj-info"
                     [ "--project"; path; "--fcs"; "--serialize" ]
                     (timeoutFromEnv "FSLANGMCP_PROJ_INFO_TIMEOUT_MS" 120_000)
-                    CancellationToken.None
+                    cancellationToken
 
             return parseProjInfoOutput path result.ExitCode result.StandardOutput result.StandardError
         with
@@ -1138,7 +1138,7 @@ let private mainCore argv =
                                             "projectPath is required. Either pass it explicitly or call set_project first to establish a default."
                                     ))
                             | Some path ->
-                                toolResult (fun () -> runLimited fcsGate ct (fun () -> runProjInfoAsync path)))
+                                toolResult (fun () -> runLimited fcsGate ct (fun () -> runProjInfoAsync ct path)))
                     |> unwrapResult
                 )
 

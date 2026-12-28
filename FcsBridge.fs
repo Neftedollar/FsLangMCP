@@ -126,7 +126,8 @@ module private FieldFormClassifier =
             match field with
             | SynExprRecordField((SynLongIdent(id = idents), _), _, _, _, _) -> tagIdents form idents d
 
-    /// Walk the full parse tree using ParsedInput.fold (FCS 43.12+).
+    /// Walk the full parse tree using ParsedInput.fold (FCS 43.12+), on a stack large
+    /// enough for deeply nested source (see SyntaxTree.fold).
     /// ParsedInput.fold is a position-independent full-tree accumulator that visits
     /// every SyntaxNode in the tree, including those inside type member bodies,
     /// for-loops, CE binds, object expressions, and all other expression-containing arms.
@@ -144,7 +145,7 @@ module private FieldFormClassifier =
             let acc = empty ()
 
             (acc, input)
-            ||> ParsedInput.fold (fun state _path node ->
+            ||> SyntaxTree.fold (fun state _path node ->
                 match node with
                 | SyntaxNode.SynExpr(SynExpr.Record(_, copyInfo, fields, _)) ->
                     tagExprFields
@@ -1875,7 +1876,7 @@ module private ReviewScanner =
                 add LargeFunction headPat.Range $"large binding (~{span} lines) — consider decomposing for readability"
 
         (acc, input)
-        ||> ParsedInput.fold (fun acc _path node ->
+        ||> SyntaxTree.fold (fun acc _path node ->
             match node with
             | SyntaxNode.SynExpr expr -> scanExpr expr
             | SyntaxNode.SynBinding binding -> scanBinding binding
@@ -3586,6 +3587,11 @@ type internal FcsBridge
 
     let freshProjectChecksInFlight =
         ConcurrentDictionary<string, Lazy<Task<FSharpDiagnostic array * string * string * ConstructorDiagnostics.Enrichment>>>()
+
+    // File and snippet checks: FCS keeps working on an abandoned one after its caller got
+    // the timeout answer, so retries must not pile up behind it.
+    let fileCheckAdmission =
+        BoundedCheckWorkAdmission("file type-check", freshProjectCheckCapacity)
 
     let snapshotComputationAdmission =
         BoundedCheckWorkAdmission("project snapshot computation", 1)
@@ -12849,116 +12855,136 @@ type internal FcsBridge
                     match resolveSnippetProject args.projectPath args.path with
                     | Error reason -> return invalid reason
                     | Ok(fsproj, projectSelectionNote) ->
-                        let! options, optionsSource = this.ResolveFsprojOptions(fsproj)
-                        let ext = if mode = "fsi" then ".fsi" else ".fs"
+                        let runSnippetCheck () =
+                            task {
+                                let! options, optionsSource = this.ResolveFsprojOptions(fsproj)
+                                let ext = if mode = "fsi" then ".fsi" else ".fs"
 
-                        let snippetFile = createSnippetFile "fslangmcp_check" ext
+                                let snippetFile = createSnippetFile "fslangmcp_check" ext
+
+                                try
+                                    File.WriteAllText(snippetFile, snippetText)
+
+                                    let snippetSourceFiles =
+                                        match snippetPosition with
+                                        | "start" -> Array.append [| snippetFile |] options.SourceFiles
+                                        | _ -> Array.append options.SourceFiles [| snippetFile |]
+
+                                    let modifiedOptions =
+                                        { options with
+                                            SourceFiles = snippetSourceFiles }
+
+                                    let sourceText = SourceText.ofString snippetText
+
+                                    let! parseResults, checkAnswer =
+                                        checker.ParseAndCheckFileInProject(snippetFile, 0, sourceText, modifiedOptions)
+                                        |> asTask
+
+                                    let checkDiagnostics, succeeded =
+                                        match checkAnswer with
+                                        | FSharpCheckFileAnswer.Succeeded r -> r.Diagnostics, true
+                                        | FSharpCheckFileAnswer.Aborted -> [||], false
+
+                                    // The caller sent text, not a file: everything below scopes the
+                                    // diagnostic list to the snippet's CONTENT (#187).
+                                    //  - keep only diagnostics attached to the temp file — the rest
+                                    //    (missing Compile entries, synthetic 'startup') describe the
+                                    //    project context, which file/project scope already reports;
+                                    //  - drop FS0222 (must begin with namespace/module) and FS0225
+                                    //    (source-file bookkeeping): both describe the temp-file
+                                    //    wrapper, so a valid bare `let` snippet is clean, not errors;
+                                    //  - dedup — FS0222-style diagnostics arrive identically in both
+                                    //    the parse and the check halves of the append.
+                                    //  - `# 1 "Lexer.fsl"` in generated code moves the diagnostics that
+                                    //    follow it to that name; they are still about the snippet.
+                                    let snippetPath = normalizePath snippetFile
+                                    let directiveFiles = SnippetLineDirectives.fileNames snippetText
+
+                                    let reportedFile (d: FSharpDiagnostic) =
+                                        let fileName = normalizePath d.FileName
+
+                                        if fileName = snippetPath then
+                                            Some "snippet"
+                                        else
+                                            // The directive may name a real project file. Then its own
+                                            // errors count too: better than a false "clean".
+                                            directiveFiles
+                                            |> Array.tryFind (fun name -> Path.GetFileName name = Path.GetFileName fileName)
+
+                                    let allDiags =
+                                        Array.append parseResults.Diagnostics checkDiagnostics
+                                        |> Array.filter (reportedFile >> Option.isSome)
+                                        |> Array.filter (fun d -> d.ErrorNumber <> 222 && d.ErrorNumber <> 225)
+                                        |> Array.distinctBy (fun d ->
+                                            d.ErrorNumber, d.Severity, d.StartLine, d.StartColumn, d.EndLine, d.EndColumn, d.Message)
+
+                                    let errorCount, warningCount = countDiagnosticsBySeverity allDiags
+                                    let infoCount = countInfoDiagnostics allDiags
+
+                                    let verdict, analyzed, reason =
+                                        if not succeeded then
+                                            "unknown", false, Some "Type checking was aborted; snippet verdict is indeterminate."
+                                        elif errorCount > 0 then
+                                            "errors", true, None
+                                        else
+                                            "clean", true, None
+
+                                    let enrichment =
+                                        match checkAnswer with
+                                        | FSharpCheckFileAnswer.Succeeded results ->
+                                            ConstructorDiagnostics.fromFileResults parseResults results
+                                        | FSharpCheckFileAnswer.Aborted -> ConstructorDiagnostics.empty
+
+                                    let nodes, _ = surfaceFcs enrichment allDiags
+
+                                    // Surface the logical name instead of leaking a /tmp path the
+                                    // caller never made.
+                                    for node, diagnostic in Array.zip nodes allDiags do
+                                        node["file"] <- jstr (reportedFile diagnostic |> Option.defaultValue "snippet")
+
+                                    return
+                                        build
+                                            verdict
+                                            analyzed
+                                            "fcs"
+                                            None
+                                            errorCount
+                                            warningCount
+                                            infoCount
+                                            allDiags.Length
+                                            nodes
+                                            [||] // synthetic temp file — no meaningful source path to surface
+                                            reason
+                                            [ "mode", jstr mode
+                                              "snippetPosition", jstr snippetPosition
+                                              "projectFileName", jstr options.ProjectFileName
+                                              "projectSelectionNote",
+                                              (projectSelectionNote |> Option.map jstr |> Option.defaultValue null)
+                                              "optionsSource", jstr optionsSource ]
+                                finally
+                                    try
+                                        if File.Exists snippetFile then
+                                            File.Delete snippetFile
+                                    with _ ->
+                                        ()
+                            }
+
+                        let blockedSnippet failure =
+                            build "unknown" false "fcs" None 0 0 0 0 [||] [||] (Some(blockingFailureMessage failure))
+                                ([ "mode", jstr mode
+                                   "snippetPosition", jstr snippetPosition
+                                   "projectFileName", jstr fsproj
+                                   "projectSelectionNote",
+                                   (projectSelectionNote |> Option.map jstr |> Option.defaultValue null) ]
+                                 @ blockingFields failure)
 
                         try
-                            File.WriteAllText(snippetFile, snippetText)
+                            let! completed =
+                                awaitWithinOverallBudget (fun () -> fileCheckAdmission.TryRun(fsproj, runSnippetCheck))
 
-                            let snippetSourceFiles =
-                                match snippetPosition with
-                                | "start" -> Array.append [| snippetFile |] options.SourceFiles
-                                | _ -> Array.append options.SourceFiles [| snippetFile |]
-
-                            let modifiedOptions =
-                                { options with
-                                    SourceFiles = snippetSourceFiles }
-
-                            let sourceText = SourceText.ofString snippetText
-
-                            let! parseResults, checkAnswer =
-                                checker.ParseAndCheckFileInProject(snippetFile, 0, sourceText, modifiedOptions)
-                                |> asTask
-
-                            let checkDiagnostics, succeeded =
-                                match checkAnswer with
-                                | FSharpCheckFileAnswer.Succeeded r -> r.Diagnostics, true
-                                | FSharpCheckFileAnswer.Aborted -> [||], false
-
-                            // The caller sent text, not a file: everything below scopes the
-                            // diagnostic list to the snippet's CONTENT (#187).
-                            //  - keep only diagnostics attached to the temp file — the rest
-                            //    (missing Compile entries, synthetic 'startup') describe the
-                            //    project context, which file/project scope already reports;
-                            //  - drop FS0222 (must begin with namespace/module) and FS0225
-                            //    (source-file bookkeeping): both describe the temp-file
-                            //    wrapper, so a valid bare `let` snippet is clean, not errors;
-                            //  - dedup — FS0222-style diagnostics arrive identically in both
-                            //    the parse and the check halves of the append.
-                            //  - `# 1 "Lexer.fsl"` in generated code moves the diagnostics that
-                            //    follow it to that name; they are still about the snippet.
-                            let snippetPath = normalizePath snippetFile
-                            let directiveFiles = SnippetLineDirectives.fileNames snippetText
-
-                            let reportedFile (d: FSharpDiagnostic) =
-                                let fileName = normalizePath d.FileName
-
-                                if fileName = snippetPath then
-                                    Some "snippet"
-                                else
-                                    // The directive may name a real project file. Then its own
-                                    // errors count too: better than a false "clean".
-                                    directiveFiles
-                                    |> Array.tryFind (fun name -> Path.GetFileName name = Path.GetFileName fileName)
-
-                            let allDiags =
-                                Array.append parseResults.Diagnostics checkDiagnostics
-                                |> Array.filter (reportedFile >> Option.isSome)
-                                |> Array.filter (fun d -> d.ErrorNumber <> 222 && d.ErrorNumber <> 225)
-                                |> Array.distinctBy (fun d ->
-                                    d.ErrorNumber, d.Severity, d.StartLine, d.StartColumn, d.EndLine, d.EndColumn, d.Message)
-
-                            let errorCount, warningCount = countDiagnosticsBySeverity allDiags
-                            let infoCount = countInfoDiagnostics allDiags
-
-                            let verdict, analyzed, reason =
-                                if not succeeded then
-                                    "unknown", false, Some "Type checking was aborted; snippet verdict is indeterminate."
-                                elif errorCount > 0 then
-                                    "errors", true, None
-                                else
-                                    "clean", true, None
-
-                            let enrichment =
-                                match checkAnswer with
-                                | FSharpCheckFileAnswer.Succeeded results ->
-                                    ConstructorDiagnostics.fromFileResults parseResults results
-                                | FSharpCheckFileAnswer.Aborted -> ConstructorDiagnostics.empty
-
-                            let nodes, _ = surfaceFcs enrichment allDiags
-
-                            // Surface the logical name instead of leaking a /tmp path the
-                            // caller never made.
-                            for node, diagnostic in Array.zip nodes allDiags do
-                                node["file"] <- jstr (reportedFile diagnostic |> Option.defaultValue "snippet")
-
-                            return
-                                build
-                                    verdict
-                                    analyzed
-                                    "fcs"
-                                    None
-                                    errorCount
-                                    warningCount
-                                    infoCount
-                                    allDiags.Length
-                                    nodes
-                                    [||] // synthetic temp file — no meaningful source path to surface
-                                    reason
-                                    [ "mode", jstr mode
-                                      "snippetPosition", jstr snippetPosition
-                                      "projectFileName", jstr options.ProjectFileName
-                                      "projectSelectionNote",
-                                      (projectSelectionNote |> Option.map jstr |> Option.defaultValue null)
-                                      "optionsSource", jstr optionsSource ]
-                        finally
-                            try
-                                if File.Exists snippetFile then
-                                    File.Delete snippetFile
-                            with _ ->
-                                ()
+                            return completed |> Option.defaultWith (fun () -> blockedSnippet CheckTimedOut)
+                        with busy when boundedCheckWorkFailureIsBusy busy ->
+                            return blockedSnippet (CheckBusy busy.Message)
                 | _ -> return invalid "scope='snippet' requires non-empty 'snippet' text."
 
             // ── file / project / workspace ───────────────────────────────────────
@@ -13442,7 +13468,11 @@ type internal FcsBridge
                                      @ blockingFields (CheckSdkNotFound failure))
                         | SdkPreflight.Proceed ->
                             try
-                                return! runTrustedFileCheck ()
+                                let! completed =
+                                    awaitWithinOverallBudget (fun () ->
+                                        fileCheckAdmission.TryRun(fullPath, runTrustedFileCheck))
+
+                                return completed |> Option.defaultWith (fun () -> blockedTrustedFile CheckTimedOut)
                             with
                             | SdkPreflight.SdkPinUnsatisfiable failure ->
                                 return blockedTrustedFile (CheckSdkNotFound failure)

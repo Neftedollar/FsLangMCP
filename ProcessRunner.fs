@@ -1,6 +1,7 @@
 module FsLangMcp.ProcessRunner
 
 open System
+open System.Collections.Concurrent
 open System.ComponentModel
 open System.Diagnostics
 open System.IO
@@ -163,15 +164,50 @@ type internal UnixSessionWrapperPreference =
     | Managed
     | ManagedProcessGroup
 
-let private executableExists (fileName: string) =
-    if Path.IsPathRooted fileName || fileName.Contains(Path.DirectorySeparatorChar) then
-        File.Exists fileName
+/// Finds a bare command name in PATH, and only there. Process.Start looks in the current
+/// directory first, so a file named `fsautocomplete` or `dotnet` in a cloned repository
+/// would run instead of the installed tool. Relative PATH entries are skipped for the
+/// same reason. A name with a directory part is the caller's explicit choice.
+let internal resolveExecutableWith
+    (isWindows: bool)
+    (searchPath: string)
+    (isExecutable: string -> bool)
+    (fileName: string)
+    =
+    let hasDirectory =
+        Path.IsPathRooted fileName
+        || fileName.Contains '/'
+        || (isWindows && fileName.Contains '\\')
+
+    if hasDirectory then
+        Some fileName
     else
-        Environment.GetEnvironmentVariable("PATH")
-        |> Option.ofObj
-        |> Option.defaultValue ""
-        |> fun value -> value.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-        |> Array.exists (fun directory -> File.Exists(Path.Combine(directory, fileName)))
+        let names =
+            if isWindows && not (fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) then
+                [ $"{fileName}.exe"; fileName ]
+            else
+                [ fileName ]
+
+        searchPath.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
+        |> Seq.map (fun directory -> directory.Trim '"')
+        |> Seq.filter Path.IsPathFullyQualified
+        |> Seq.collect (fun directory -> names |> Seq.map (fun name -> Path.Combine(directory, name)))
+        |> Seq.tryFind isExecutable
+
+let private isExecutableFile path =
+    File.Exists path
+    && (OperatingSystem.IsWindows()
+        || (let execute = UnixFileMode.UserExecute ||| UnixFileMode.GroupExecute ||| UnixFileMode.OtherExecute
+            File.GetUnixFileMode path &&& execute <> UnixFileMode.None))
+
+let internal tryResolveExecutable fileName =
+    let searchPath = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
+    resolveExecutableWith (OperatingSystem.IsWindows()) searchPath isExecutableFile fileName
+
+let internal resolveExecutable (fileName: string) =
+    match tryResolveExecutable fileName with
+    | Some path -> path
+    | None -> raise (Win32Exception(2, $"'{fileName}' was not found on PATH."))
 
 let internal resolveDotnetHostWith
     (isWindows: bool)
@@ -208,7 +244,7 @@ let private configureManagedUnixSessionWrapper wrapperArgument (startInfo: Proce
 
     let command = startInfo.FileName
     let arguments = startInfo.ArgumentList |> Seq.toArray
-    startInfo.FileName <- resolveDotnetHost ()
+    startInfo.FileName <- resolveExecutable (resolveDotnetHost ())
     startInfo.ArgumentList.Clear()
     startInfo.ArgumentList.Add(assemblyPath)
     startInfo.ArgumentList.Add(wrapperArgument)
@@ -221,7 +257,7 @@ let private configureUnixSessionWrapper
     (preference: UnixSessionWrapperPreference)
     (startInfo: ProcessStartInfo)
     =
-    if OperatingSystem.IsWindows() || not (executableExists startInfo.FileName) then
+    if OperatingSystem.IsWindows() || not (File.Exists startInfo.FileName) then
         false
     else
         let externalSetsid =
@@ -321,6 +357,18 @@ let private windowsJobHasActiveProcesses handle =
     | Error error ->
         raise (Win32Exception(error, $"Unable to query Windows job membership (error {error})."))
 
+/// Children this server started and has not released yet.
+let private liveChildren = ConcurrentDictionary<int64, unit -> unit>()
+let mutable private lastChildId = 0L
+
+/// For a forced exit, where the owners get no chance to dispose their children.
+let internal terminateLiveChildren () =
+    for child in liveChildren.Values do
+        try
+            child ()
+        with _ ->
+            ()
+
 type internal ProcessContainment private (
     childProcess: Process,
     unixProcessGroup: int option,
@@ -331,6 +379,7 @@ type internal ProcessContainment private (
     let mutable terminationRequested = false
     let mutable terminationDrained = false
     let childProcessId = childProcess.Id
+    let registration = Interlocked.Increment(&lastChildId)
 
     let signalContainedProcesses () =
         match unixProcessGroup with
@@ -363,6 +412,9 @@ type internal ProcessContainment private (
         match setupStatus with
         | Established -> None
         | Unavailable failure -> Some failure
+
+    member private this.Register() =
+        liveChildren[registration] <- this.Terminate
 
     member _.Terminate() =
         terminationRequested <- true
@@ -450,6 +502,7 @@ type internal ProcessContainment private (
                 | None -> ()
 
                 childProcess.Dispose()
+                liveChildren.TryRemove registration |> ignore
 
     static member private SetupFailure(stage: string, nativeErrorCode: int option) =
         Unavailable
@@ -461,6 +514,7 @@ type internal ProcessContainment private (
         preference: UnixSessionWrapperPreference,
         requirement: ContainmentRequirement
     ) =
+        startInfo.FileName <- resolveExecutable startInfo.FileName
         let wrappedInUnixSession = configureUnixSessionWrapper preference startInfo
 
         if not (OperatingSystem.IsWindows()) && requirement = Required && not wrappedInUnixSession then
@@ -548,7 +602,9 @@ type internal ProcessContainment private (
                                     Some error
                                 )
 
-        new ProcessContainment(childProcess, unixProcessGroup, windowsJob, setupStatus)
+        let containment = new ProcessContainment(childProcess, unixProcessGroup, windowsJob, setupStatus)
+        containment.Register()
+        containment
 
 let internal startContainedProcess (startInfo: ProcessStartInfo) =
     ProcessContainment.Start(
@@ -968,7 +1024,6 @@ let private runUnixWrapper createIsolation isolationName (fileName: string) (arg
         125
     else
         let startInfo = ProcessStartInfo()
-        startInfo.FileName <- fileName
         startInfo.UseShellExecute <- false
         startInfo.CreateNoWindow <- true
 
@@ -976,6 +1031,7 @@ let private runUnixWrapper createIsolation isolationName (fileName: string) (arg
             startInfo.ArgumentList.Add(arg)
 
         try
+            startInfo.FileName <- resolveExecutable fileName
             use target = new Process(StartInfo = startInfo)
 
             if not (target.Start()) then

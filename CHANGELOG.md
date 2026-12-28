@@ -36,12 +36,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qualified record fields such as `{ Outer.F = 1 }` are reported as writes or patterns,
   not as `field-read`.
 - `enclosingTest` names the test for any self identifier, not `__` or `x`.
+- `check` honours `timeoutMs` for `scope="file"` and `scope="snippet"`: it answers `unknown`
+  with `blockingReason.errorKind` `timeout` at the deadline instead of waiting for the compiler.
+- A very long operator chain or thousands of sequential `let`s in one function no longer
+  crash the server in `find`, `fcs_review_scan` or `check`.
+- The server exits within about two seconds after the client disconnects or it receives
+  SIGTERM, even while the compiler is busy, and stops its child processes.
+- Cancelling `fcs_get_project_options` stops the `proj-info` process.
 
 ### Security
 
 - A file path alone no longer makes the server run MSBuild for a project that does not
   list that file. Projects placed directly in a shared temporary directory such as `/tmp`
   are never selected implicitly.
+- `fsautocomplete`, `fsharp-analyzers`, `proj-info` and `dotnet` are started from `PATH`
+  only. A file with one of these names in the server's working directory, for example at the
+  root of a cloned repository, is no longer run instead.
 
 ### Tests and CI
 
