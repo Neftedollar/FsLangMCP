@@ -12,8 +12,9 @@ on:
       - 'NuGet.config'
       - 'global.json'
       - '.github/workflows/docs.yml'
+  # No branch filter: stacked PRs target another PR's branch, and GitHub does not
+  # re-run checks when such a PR is later retargeted to main.
   pull_request:
-    branches: [main]
     paths:
       - 'docs/**'
       - 'CHANGELOG.md'

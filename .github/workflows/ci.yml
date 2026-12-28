@@ -3,12 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
+  # No branch filter: stacked PRs target another PR's branch, and GitHub does not
+  # re-run checks when such a PR is later retargeted to main.
   pull_request:
-    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+# Every job only reads the repository; artifacts do not need a token scope.
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
