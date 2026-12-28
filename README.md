@@ -427,6 +427,11 @@ replacement, but documenting the risk does not remove the vulnerabilities.
   dependency checks before they enter the supported set.
 - Load only projects you trust. Use an isolated environment for untrusted code;
   do not treat the MCP server or its child processes as a security boundary.
+  Reading a project evaluates it with MSBuild, which can run code from the project and
+  its imports. For a directory or solution this covers every member: `project_health`
+  with `workspacePath` evaluates each `.fsproj` below that directory.
+- FsLangMCP starts its own tools from `PATH` only. FSAC starts `dotnet` itself when it
+  formats code, and .NET looks in the current directory (the workspace root) first.
 
 Treat this as a documented dependency risk, not an advisory-free toolchain. If
 your security policy disallows these dependencies, do not use the affected
