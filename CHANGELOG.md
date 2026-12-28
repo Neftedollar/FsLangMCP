@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `check` no longer reports `clean` for something it did not check:
+  - A solution member that is missing on disk makes the workspace verdict `unknown`
+    (or `errors`). `projectsMissing` counts such members.
+  - `scope="project"` checks the project that lists `path`. For a solution or directory
+    with several projects and no `path`, it asks for one `.fsproj` instead of silently
+    checking the first.
+  - A project that does not compile the requested `path` gives `unknown`.
+  - An edit to the `.fsproj` or its imports while the project is being evaluated no
+    longer leaves outdated compiler options in the cache.
+  - Errors after a line directive (`# 1 "Lexer.fsl"`) in a snippet are reported.
+- A snippet uses the project that its `path` belongs to when a solution is active.
+- Editing a script loaded with `#load` refreshes the options of the script that loads it.
+
+### Security
+
+- A file path alone no longer makes the server run MSBuild for a project that does not
+  list that file. Projects placed directly in a shared temporary directory such as `/tmp`
+  are never selected implicitly.
+
 ### Tests and CI
 
 - The documentation site builds with YamlDotNet 18.1.2. Version 18.1.0 has a known

@@ -800,3 +800,173 @@ module internal SolutionParsing =
     /// sweep callers must use discoverProjects when declared membership affects coverage.
     let listProjects (workspacePath: string) : string array =
         discoverProjects workspacePath |> loadableProjectPaths
+
+// ─── NearestProject ───────────────────────────────────────────────────────────
+// Which project may supply compiler options for a source file named without one.
+//
+// Evaluating a .fsproj executes its MSBuild targets, and a check of the wrong project
+// can look clean. So a project found by walking up from the file is used only when its
+// XML lists that file, or when the XML alone cannot rule it out (globs, properties,
+// imports). Evaluated SourceFiles stay the final word on membership.
+module internal NearestProject =
+    [<RequireQualifiedAccess>]
+    type Ownership =
+        | Listed
+        | Undecided
+        | NotListed
+
+    [<RequireQualifiedAccess>]
+    type Result =
+        /// This project lists the file, or could include it through a glob/import.
+        | Owner of projectPath: string
+        /// The closest project, which does not list the file. It was not evaluated.
+        | NotListed of nearestProjectPath: string
+        | NoProject
+
+    let private noDtd = XmlReaderSettings(DtdProcessing = DtdProcessing.Prohibit)
+
+    let private loadXml (path: string) =
+        use reader = XmlReader.Create(path, noDtd)
+        XDocument.Load reader
+
+    // Match local names: old-style projects put every element in the MSBuild namespace.
+    let private elements name (doc: XDocument) =
+        doc.Descendants() |> Seq.filter (fun element -> element.Name.LocalName = name)
+
+    let private includes (doc: XDocument) =
+        elements "Compile" doc
+        |> Seq.choose (attr "Include")
+        |> Seq.collect (fun value ->
+            value.Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries))
+        |> Seq.toArray
+
+    let private needsEvaluation (includePath: string) =
+        includePath.IndexOfAny [| '*'; '?'; '$'; '@'; '%' |] >= 0
+
+    /// Directory.Build.* is imported implicitly, so it can add Compile items unseen.
+    let private inheritsCompileItems (projectDirectory: string) =
+        let nearestDeclaresCompile name =
+            let rec walk (directory: string) =
+                if isNull directory then
+                    false
+                else
+                    let path = Path.Combine(directory, name)
+
+                    if File.Exists path then
+                        try
+                            let doc = loadXml path
+                            (includes doc).Length > 0 || elements "Import" doc |> Seq.isEmpty |> not
+                        with _ ->
+                            true
+                    else
+                        walk (Path.GetDirectoryName directory)
+
+            walk projectDirectory
+
+        nearestDeclaresCompile "Directory.Build.props" || nearestDeclaresCompile "Directory.Build.targets"
+
+    let ownership (projectPath: string) (filePath: string) =
+        try
+            let projectDirectory = Path.GetDirectoryName(Path.GetFullPath projectPath)
+            let fullPath = Path.GetFullPath filePath
+            let doc = loadXml projectPath
+            let literal, dynamic = includes doc |> Array.partition (needsEvaluation >> not)
+
+            // Ignoring case can only over-select; the evaluated SourceFiles decide.
+            if
+                literal
+                |> Array.exists (fun includePath ->
+                    String.Equals(
+                        resolveIncludePath projectDirectory includePath,
+                        fullPath,
+                        StringComparison.OrdinalIgnoreCase
+                    ))
+            then
+                Ownership.Listed
+            elif
+                dynamic.Length > 0
+                || elements "Import" doc |> Seq.isEmpty |> not
+                || inheritsCompileItems projectDirectory
+            then
+                Ownership.Undecided
+            else
+                Ownership.NotListed
+        with _ ->
+            // Unreadable or malformed: let evaluation report what is wrong with it.
+            Ownership.Undecided
+
+    /// A sticky, world-writable directory such as /tmp: any local user can drop a
+    /// project there, so it never supplies one implicitly. Plain 0777 is not enough to
+    /// reject a directory, because WSL and container mounts report it for everything.
+    let isSharedTemporaryDirectory (directory: string) =
+        if OperatingSystem.IsWindows() then
+            false
+        else
+            try
+                let mode = File.GetUnixFileMode directory
+                mode.HasFlag UnixFileMode.StickyBit && mode.HasFlag UnixFileMode.OtherWrite
+            with _ ->
+                false
+
+    /// Walks up from the file. `beforeStep`/`shouldContinue` let a retained discovery
+    /// worker stop between filesystem steps once its callers are gone.
+    let findWithContinuation
+        (filePath: string)
+        (beforeStep: string -> int -> unit)
+        (shouldContinue: unit -> bool)
+        : Result =
+        let ensure phase index =
+            beforeStep phase index
+
+            if not (shouldContinue ()) then
+                raise (TimeoutException($"Nearest-project discovery expired during {phase}."))
+
+        let fullPath = Path.GetFullPath filePath
+
+        let rec walk directoryIndex fileIndex nearest (directory: string) =
+            if isNull directory then
+                match nearest with
+                | Some project -> Result.NotListed project
+                | None -> Result.NoProject
+            else
+                ensure "nearest-project-directory" directoryIndex
+                let candidates = ResizeArray<string>()
+                let mutable currentFileIndex = fileIndex
+
+                if not (isSharedTemporaryDirectory directory) then
+                    try
+                        use projects = Directory.EnumerateFiles(directory, "*.fsproj").GetEnumerator()
+                        let mutable reading = true
+
+                        while reading do
+                            ensure "nearest-project-file" currentFileIndex
+
+                            if projects.MoveNext() then
+                                candidates.Add projects.Current
+                                currentFileIndex <- currentFileIndex + 1
+                            else
+                                reading <- false
+                    with
+                    | :? UnauthorizedAccessException
+                    | :? IOException -> () // e.g. an unreadable ancestor of a readable checkout
+
+                // Enumeration order depends on the filesystem; the answer must not.
+                candidates.Sort StringComparer.Ordinal
+                let classified = candidates |> Seq.map (fun path -> path, ownership path fullPath) |> Seq.toArray
+
+                let withOwnership expected =
+                    classified |> Array.tryFind (fun (_, actual) -> actual = expected) |> Option.map fst
+
+                match withOwnership Ownership.Listed |> Option.orElse (withOwnership Ownership.Undecided) with
+                | Some project -> Result.Owner project
+                | None ->
+                    let nearest = nearest |> Option.orElse (Seq.tryHead candidates)
+                    walk (directoryIndex + 1) currentFileIndex nearest (Path.GetDirectoryName directory)
+
+        walk 0 0 None (Path.GetDirectoryName fullPath)
+
+    let find (filePath: string) : Result =
+        findWithContinuation filePath (fun _ _ -> ()) (fun () -> true)
+
+    let notListedMessage (filePath: string) (nearestProjectPath: string) =
+        $"'{filePath}' is not listed in a project. The nearest one, '{nearestProjectPath}', has no <Compile> item for it. Add the file there, or pass projectPath for the project that compiles it."

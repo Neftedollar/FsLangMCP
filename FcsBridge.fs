@@ -24,58 +24,26 @@ open Ionide.ProjInfo.Types
 
 // ─── Helper: find nearest .fsproj ──────────────────────────────────────────────
 
+/// Finds the names a snippet assigns with `# 12 "Lexer.fsl"` / `#line 12 "Lexer.fsl"`.
+module private SnippetLineDirectives =
+    let private pattern =
+        System.Text.RegularExpressions.Regex(
+            "^[ \\t]*#[ \\t]*(?:line[ \\t]+)?[0-9]+[ \\t]+@?\"([^\"\\r\\n]+)\"",
+            System.Text.RegularExpressions.RegexOptions.Multiline
+            ||| System.Text.RegularExpressions.RegexOptions.NonBacktracking,
+            TimeSpan.FromSeconds 1.0
+        )
+
+    let fileNames (source: string) =
+        pattern.Matches source |> Seq.map (fun m -> m.Groups[1].Value) |> Seq.distinct |> Seq.toArray
+
+/// The project that lists the file, or may include it through a glob or import.
+/// A nearby project that does not list the file is no context for it: see NearestProject.
 let private findNearestFsproj (filePath: string) : string option =
-    let rec walk (dir: string) =
-        if isNull dir then
-            None
-        else
-            let fsprojs = Directory.GetFiles(dir, "*.fsproj")
-
-            if fsprojs.Length > 0 then
-                Some fsprojs[0]
-            else
-                walk (Path.GetDirectoryName(dir))
-
-    walk (Path.GetDirectoryName(Path.GetFullPath(filePath)))
-
-/// Find-only nearest-project walk. The general helper above keeps its existing
-/// behavior for other tools; find can stop its retained discovery worker between
-/// individual directory entries when the shared deadline or caller ends.
-let private findNearestFsprojWithContinuation
-    (filePath: string)
-    (beforeStep: string -> int -> unit)
-    (shouldContinue: unit -> bool)
-    : string option =
-    let ensure phase index =
-        beforeStep phase index
-
-        if not (shouldContinue ()) then
-            raise (TimeoutException($"Find nearest-project discovery expired during {phase}."))
-
-    let rec walk directoryIndex fileIndex (dir: string) =
-        if isNull dir then
-            None
-        else
-            ensure "nearest-project-directory" directoryIndex
-            use fsprojs = Directory.EnumerateFiles(dir, "*.fsproj").GetEnumerator()
-            let mutable currentFileIndex = fileIndex
-            let mutable found = None
-            let mutable reading = true
-
-            while reading && Option.isNone found do
-                ensure "nearest-project-file" currentFileIndex
-
-                if fsprojs.MoveNext() then
-                    found <- Some fsprojs.Current
-                    currentFileIndex <- currentFileIndex + 1
-                else
-                    reading <- false
-
-            match found with
-            | Some project -> Some project
-            | None -> walk (directoryIndex + 1) currentFileIndex (Path.GetDirectoryName(dir))
-
-    walk 0 0 (Path.GetDirectoryName(Path.GetFullPath(filePath)))
+    match NearestProject.find filePath with
+    | NearestProject.Result.Owner project -> Some project
+    | NearestProject.Result.NotListed _
+    | NearestProject.Result.NoProject -> None
 
 let private explicitFsproj (projectPath: string option) : string option =
     projectPath
@@ -3059,7 +3027,9 @@ type private WaiterAwareSingleFlightWaiter<'T>(flight: WaiterAwareSingleFlight<'
 type private CheckTargetDiscoveryResult =
     | Scope of string
     | Project of string option
-    | Projects of string array
+    /// The target exists but does not name one project to check; carries the reason.
+    | Unresolved of string
+    | Projects of SolutionParsing.ProjectDiscovery array
     | Busy of string
 
 // ─── NugetPackageMap (issue #191) ───────────────────────────────────────────────
@@ -3411,6 +3381,9 @@ module internal NugetPackageMap =
 type internal FcsBridge
     (
         ?projectEvaluationBeforeLoadOverride: (string -> Task),
+        // Runs between MSBuild evaluation and the input fingerprint, where an edit used
+        // to make outdated options look current.
+        ?projectEvaluationAfterLoadOverride: (string -> Task),
         ?analysisSnapshotKeyBeforeComputeOverride: (unit -> unit),
         ?checkTargetDiscoveryBeforeComputeOverride: (unit -> unit),
         ?checkProjectDiscoveryBeforeFallbackOverride: (unit -> unit),
@@ -3939,11 +3912,30 @@ type internal FcsBridge
                         }
                 ))
 
+    /// Every F# project the target declares, including ones missing on disk: a verdict
+    /// for the target cannot be "clean" while a declared project was not checked.
+    let discoverCheckProjects (target: string) =
+        match SolutionParsing.discoverProjects target with
+        | [||] when target.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) ->
+            [| { SolutionParsing.ProjectPath = target
+                 SolutionParsing.Status = SolutionParsing.ProjectDiscoveryStatus.Missing } |]
+        | projects -> projects
+
+    let severalProjectsMessage (target: string) (projects: SolutionParsing.ProjectDiscovery array) =
+        let names =
+            projects
+            |> Array.truncate 10
+            |> Array.map (SolutionParsing.projectPath >> Path.GetFileName)
+            |> String.concat ", "
+
+        let more = if projects.Length > 10 then ", …" else ""
+        $"'{target}' has {projects.Length} F# projects ({names}{more})"
+
     let resolveSingleCheckProject
         (target: string)
         (sourcePath: string option)
         (hasActiveWaiters: unit -> bool)
-        =
+        : CheckTargetDiscoveryResult =
         let ensureWorkerNeeded () =
             if not (hasActiveWaiters ()) then
                 raise (TimeoutException("The check discovery worker has no active callers."))
@@ -3951,17 +3943,19 @@ type internal FcsBridge
         ensureWorkerNeeded ()
 
         if target.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) then
-            Some target
+            CheckTargetDiscoveryResult.Project(Some target)
         else
-            let nearest =
+            let sourcePath = sourcePath |> Option.filter (String.IsNullOrWhiteSpace >> not)
+
+            let owner =
                 sourcePath
                 |> Option.bind (fun path ->
                     ensureWorkerNeeded ()
                     findNearestFsproj path)
                 |> Option.map normalizePath
 
-            match nearest with
-            | Some fsproj -> Some fsproj
+            match owner with
+            | Some fsproj -> CheckTargetDiscoveryResult.Project(Some fsproj)
             | None ->
                 // Nearest lookup may outlive every caller. Only current live waiters
                 // authorize the next scan; the leader's deadline does not own it.
@@ -3969,7 +3963,86 @@ type internal FcsBridge
                 checkProjectDiscoveryBeforeFallbackOverride |> Option.iter (fun hook -> hook ())
                 ensureWorkerNeeded ()
                 Interlocked.Increment(&checkProjectDiscoveryFallbackCount) |> ignore
-                SolutionParsing.listProjects target |> Array.tryHead
+                let declared = SolutionParsing.discoverProjects target
+
+                // A linked source lives outside its project's directory, so walking up
+                // from it cannot find the member that compiles it.
+                let listing =
+                    sourcePath
+                    |> Option.bind (fun path ->
+                        declared
+                        |> Array.filter SolutionParsing.isLoadable
+                        |> Array.map SolutionParsing.projectPath
+                        |> Array.tryFind (fun project ->
+                            ensureWorkerNeeded ()
+                            NearestProject.ownership project path = NearestProject.Ownership.Listed))
+
+                match listing, declared with
+                | Some project, _ -> CheckTargetDiscoveryResult.Project(Some project)
+                | None, [||] -> CheckTargetDiscoveryResult.Project None
+                | None, [| only |] when SolutionParsing.isLoadable only ->
+                    CheckTargetDiscoveryResult.Project(Some(SolutionParsing.projectPath only))
+                | None, [| missing |] ->
+                    CheckTargetDiscoveryResult.Unresolved
+                        $"'{target}' declares '{SolutionParsing.projectPath missing}', which does not exist."
+                | None, several ->
+                    let several = severalProjectsMessage target several
+
+                    CheckTargetDiscoveryResult.Unresolved(
+                        match sourcePath with
+                        | Some path -> $"{several}, and none of them lists '{path}'. Pass one .fsproj as projectPath."
+                        | None ->
+                            $"scope=\"project\" checks one project, but {several}. Pass one .fsproj as projectPath, or use scope=\"workspace\" to check all of them."
+                    )
+
+    /// Project context for a snippet, plus a note when the choice was a guess. Unlike a
+    /// check of an existing file, `path` may name a file that is yet to be added.
+    let resolveSnippetProject (projectPath: string option) (sourcePath: string option) =
+        let nonBlank = Option.filter (String.IsNullOrWhiteSpace >> not)
+        let nearest = nonBlank sourcePath |> Option.map NearestProject.find
+
+        let nearestProject =
+            match nearest with
+            | Some(NearestProject.Result.Owner project)
+            | Some(NearestProject.Result.NotListed project) -> Some(normalizePath project)
+            | Some NearestProject.Result.NoProject
+            | None -> None
+
+        match nonBlank projectPath |> Option.map normalizePath with
+        | None ->
+            match nearestProject with
+            | Some project -> Ok(project, None)
+            | None ->
+                Error
+                    "snippet check needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first."
+        | Some target when target.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) -> Ok(target, None)
+        | Some target ->
+            let members =
+                SolutionParsing.discoverProjects target |> Array.filter SolutionParsing.isLoadable
+
+            let isMember project =
+                members
+                |> Array.exists (fun known ->
+                    String.Equals(
+                        normalizePath (SolutionParsing.projectPath known),
+                        project,
+                        StringComparison.OrdinalIgnoreCase
+                    ))
+
+            match resolveSingleCheckProject target sourcePath (fun () -> true), nearestProject with
+            | CheckTargetDiscoveryResult.Project(Some project), _ -> Ok(project, None)
+            | _, Some project when isMember project -> Ok(project, None)
+            | CheckTargetDiscoveryResult.Unresolved reason, _ when (nonBlank sourcePath).IsSome || members.Length = 0 ->
+                Error reason
+            | CheckTargetDiscoveryResult.Unresolved _, _ ->
+                let project = SolutionParsing.projectPath members[0]
+
+                Ok(
+                    project,
+                    Some
+                        $"{severalProjectsMessage target members}; the snippet was checked against the first one. Pass path or a .fsproj projectPath to choose."
+                )
+            | _ -> Error $"snippet check could not resolve any .fsproj from: {target}"
 
     let jstrOrNull (value: string) : JsonNode =
         if String.IsNullOrWhiteSpace(value) then
@@ -5371,6 +5444,59 @@ type internal FcsBridge
         | None -> true
         | Some fingerprint -> fingerprint.Inputs |> Array.forall projectOptionsInputStampIsCurrent
 
+    /// Inputs of a project that are known before MSBuild runs. Everything else a
+    /// project depends on (imports, references) is only known from the evaluation.
+    let captureInputsBeforeEvaluation (fsprojPath: string) =
+        let projectPath = Path.GetFullPath fsprojPath
+        let projectDirectory = Path.GetDirectoryName projectPath
+        let obj name = Path.Combine(projectDirectory, "obj", $"%s{Path.GetFileName projectPath}.nuget.g.%s{name}")
+
+        let ancestors =
+            Seq.unfold (fun (directory: DirectoryInfo) ->
+                if isNull directory then None else Some(directory.FullName, directory.Parent)) (DirectoryInfo projectDirectory)
+
+        seq {
+            yield DirectoryInput, projectDirectory
+            yield FileInput, projectPath
+            yield FileInput, obj "props"
+            yield FileInput, obj "targets"
+
+            for directory in ancestors do
+                for name in [ "Directory.Build.props"; "Directory.Build.targets"; "Directory.Packages.props" ] do
+                    yield FileInput, Path.Combine(directory, name)
+        }
+        |> Seq.map (fun (kind, path) -> captureProjectOptionsInputStamp kind path)
+        |> Seq.toArray
+
+    /// True when no input changed while the evaluation that produced the options was
+    /// running. The fingerprint is taken afterwards, so without this check it would pair
+    /// the NEW content of an edited .fsproj with the OLD options, and every later cache
+    /// validation would accept them.
+    let inputsPredateEvaluation (startedUtc: DateTime) (before: ProjectOptionsInputStamp array) (after: ProjectOptionsInputStamp array) =
+        let known = before |> Array.map (fun stamp -> (stamp.Kind, stamp.Path), stamp) |> dict
+
+        // The listing of a known directory covers its subdirectories. Evaluation itself
+        // writes to obj/, here and in referenced projects.
+        let isCoveredDirectory (stamp: ProjectOptionsInputStamp) =
+            let separator = Path.DirectorySeparatorChar
+
+            stamp.Kind = DirectoryInput
+            && ($"{stamp.Path}{separator}".Contains($"{separator}obj{separator}", StringComparison.OrdinalIgnoreCase)
+                || before
+                   |> Array.exists (fun earlier ->
+                       earlier.Kind = DirectoryInput
+                       && stamp.Path.StartsWith($"{earlier.Path}{separator}", StringComparison.Ordinal)))
+
+        after
+        |> Array.forall (fun stamp ->
+            match known.TryGetValue((stamp.Kind, stamp.Path)) with
+            // Not the timestamps: evaluation may create obj/ and touch its parent.
+            | true, earlier -> earlier.Exists = stamp.Exists && earlier.ContentHash = stamp.ContentHash
+            | false, _ ->
+                not stamp.Exists
+                || isCoveredDirectory stamp
+                || stamp.LastWriteTimeUtcTicks <= startedUtc.Ticks)
+
     let captureProjectOptionsFingerprint (projects: Ionide.ProjInfo.Types.ProjectOptions list) =
         let pathComparer =
             if OperatingSystem.IsWindows() then
@@ -5560,7 +5686,7 @@ type internal FcsBridge
 
     member private _.LoadProjectOptionsFromFsproj
         (fsprojPath: string, ensureCanContinue: unit -> unit)
-        : Task<(FSharpProjectOptions * ProjectOptionsFingerprint * EvaluatedProjectSnapshot) option> =
+        : Task<(FSharpProjectOptions * ProjectOptionsFingerprint * EvaluatedProjectSnapshot * bool) option> =
         task {
             match projectEvaluationBeforeLoadOverride with
             | Some beforeLoad -> do! beforeLoad fsprojPath
@@ -5575,7 +5701,7 @@ type internal FcsBridge
             // not retain in-process MSBuild node threads in this long-lived host.
             // The caller owns admission until the actual child has been drained.
             return!
-                Task.Run<(FSharpProjectOptions * ProjectOptionsFingerprint * EvaluatedProjectSnapshot) option>(fun () ->
+                Task.Run<(FSharpProjectOptions * ProjectOptionsFingerprint * EvaluatedProjectSnapshot * bool) option>(fun () ->
                     task {
                         ensureCanContinue ()
                         let projectDir = Path.GetDirectoryName(fsprojPath)
@@ -5592,7 +5718,14 @@ type internal FcsBridge
                         try
                             ensureCanContinue ()
                             Interlocked.Increment(&projectOptionsLoadCount) |> ignore
+                            let evaluationStartedUtc = DateTime.UtcNow
+                            let inputsBefore = captureInputsBeforeEvaluation fsprojPath
                             let! projects = ProjectEvaluation.loadProjectsAsync fsprojPath ensureCanContinue
+
+                            match projectEvaluationAfterLoadOverride with
+                            | Some afterLoad -> do! afterLoad fsprojPath
+                            | None -> ()
+
                             ensureCanContinue ()
 
                             match projects with
@@ -5600,8 +5733,12 @@ type internal FcsBridge
                                 let fcsOpts = FCS.mapToFSharpProjectOptions proj (projects |> Seq.map id)
                                 let fingerprint = captureProjectOptionsFingerprint projects
                                 let snapshot = EvaluatedProjectModel.create "ionide-proj-info" proj fcsOpts
+
+                                let inputsWereStable =
+                                    inputsPredateEvaluation evaluationStartedUtc inputsBefore fingerprint.Inputs
+
                                 ensureCanContinue ()
-                                return Some(fcsOpts, fingerprint, snapshot)
+                                return Some(fcsOpts, fingerprint, snapshot, inputsWereStable)
                             | [] -> return None
                         with
                         | :? ProjectEvaluation.PackageAssetsException as ex -> return raise ex
@@ -5679,12 +5816,24 @@ type internal FcsBridge
                             match cached with
                             | Some entry -> return entry, true
                             | None ->
-                                ensureWorkerNeeded ()
-                                let! projInfoResult =
-                                    this.LoadProjectOptionsFromFsproj(fullPath, ensureWorkerNeeded)
+                                // An edit during evaluation makes its result outdated, so
+                                // evaluate again. Under constant edits, answer with the last
+                                // result but do not cache it.
+                                let mutable projInfoResult = None
+                                let mutable attemptsLeft = 3
+
+                                while attemptsLeft > 0 do
+                                    ensureWorkerNeeded ()
+                                    let! result = this.LoadProjectOptionsFromFsproj(fullPath, ensureWorkerNeeded)
+                                    projInfoResult <- result
+
+                                    attemptsLeft <-
+                                        match result with
+                                        | Some(_, _, _, false) -> attemptsLeft - 1
+                                        | _ -> 0
 
                                 match projInfoResult with
-                                | Some(projOpts, fingerprint, evaluatedSnapshot) ->
+                                | Some(projOpts, fingerprint, evaluatedSnapshot, inputsWereStable) ->
                                     let entry =
                                         makeOptionsCacheEntry
                                             projOpts
@@ -5693,7 +5842,9 @@ type internal FcsBridge
                                             None
                                             (Some evaluatedSnapshot)
 
-                                    optionsCache.Set(fsprojKey, entry)
+                                    if inputsWereStable then
+                                        optionsCache.Set(fsprojKey, entry)
+
                                     return entry, false
                                 | None ->
                                     return
@@ -5804,9 +5955,21 @@ type internal FcsBridge
                 let resolvedFsproj =
                     requestedFsproj
                     |> Option.orElseWith (fun () ->
-                        match continuation with
-                        | Some _ -> findNearestFsprojWithContinuation fullPath (fun _ _ -> ()) callerIsNeeded
-                        | None -> findNearestFsproj fullPath)
+                        let isStillNeeded =
+                            match continuation with
+                            | Some _ -> callerIsNeeded
+                            | None -> fun () -> true
+
+                        match NearestProject.findWithContinuation fullPath (fun _ _ -> ()) isStillNeeded with
+                        | NearestProject.Result.Owner project -> Some project
+                        | NearestProject.Result.NotListed nearest when
+                            not (String.Equals(Path.GetExtension(fullPath), ".fsx", StringComparison.OrdinalIgnoreCase))
+                            ->
+                            // Do not evaluate a project that does not claim this file, and
+                            // do not check project source as if it were a script.
+                            invalidOp (NearestProject.notListedMessage fullPath nearest)
+                        | NearestProject.Result.NotListed _
+                        | NearestProject.Result.NoProject -> None)
 
                 ensureCanContinue ()
 
@@ -5850,9 +6013,14 @@ type internal FcsBridge
                         SdkPreflight.ensure [ Path.GetDirectoryName(fullPath) ]
 
                     match optionsCache.TryGet(scriptKey) with
-                    | Some cached when not trusted && cached.ScriptSourceHash = Some contentHash ->
+                    | Some cached when
+                        not trusted
+                        && cached.ScriptSourceHash = Some contentHash
+                        && projectOptionsCacheEntryIsCurrent cached
+                        ->
                         return cached.Options, cached.Source
                     | _ ->
+                        let resolutionStartedUtc = DateTime.UtcNow
                         let sourceText = SourceText.ofString text
                         ensureCanContinue ()
                         let sdkUnavailable () =
@@ -5881,10 +6049,28 @@ type internal FcsBridge
                         if trusted && (resolutionDiagnostics |> List.exists (fun d -> d.ErrorNumber = 3384)) then
                             sdkUnavailable ()
 
-                        optionsCache.Set(
-                            scriptKey,
-                            makeOptionsCacheEntry scriptOptions "scriptInference" None (Some contentHash) None
-                        )
+                        // The options hold the whole #load closure, so an edit to any loaded
+                        // script outdates them. A failed #load or #r may succeed next time.
+                        let loadedScripts =
+                            scriptOptions.SourceFiles
+                            |> Array.filter (fun file -> normalizePath file <> fullPath)
+                            |> Array.map (captureProjectOptionsInputStamp FileInput)
+
+                        let resolved =
+                            resolutionDiagnostics
+                            |> List.forall (fun d -> d.Severity <> FSharpDiagnosticSeverity.Error)
+
+                        if resolved && inputsPredateEvaluation resolutionStartedUtc [||] loadedScripts then
+                            optionsCache.Set(
+                                scriptKey,
+                                makeOptionsCacheEntry
+                                    scriptOptions
+                                    "scriptInference"
+                                    (Some { Inputs = loadedScripts })
+                                    (Some contentHash)
+                                    None
+                            )
+
                         return scriptOptions, "scriptInference"
         }
 
@@ -8241,10 +8427,10 @@ type internal FcsBridge
                     findTargetDiscoveryBeforeStepOverride
                     |> Option.defaultValue (fun _ _ -> ())
 
-                findNearestFsprojWithContinuation
-                    path
-                    beforeStep
-                    shouldContinue
+                match NearestProject.findWithContinuation path beforeStep shouldContinue with
+                | NearestProject.Result.Owner project -> Some project
+                | NearestProject.Result.NotListed _
+                | NearestProject.Result.NoProject -> None
 
             // Resolve the sweep target inside the same deadline. The nearest-project
             // filesystem walk is admitted single-flight work, never a synchronous prelude.
@@ -11834,9 +12020,7 @@ type internal FcsBridge
                                         (checkDiscoveryKey "project" target args.path)
                                         discoveryBudget
                                         (fun hasActiveWaiters ->
-                                            CheckTargetDiscoveryResult.Project(
-                                                resolveSingleCheckProject target args.path hasActiveWaiters
-                                            )))
+                                            resolveSingleCheckProject target args.path hasActiveWaiters))
 
                         match discovered with
                         | Some(CheckTargetDiscoveryResult.Project(Some fsproj)) ->
@@ -11846,10 +12030,17 @@ type internal FcsBridge
                                     (fun () -> this.ResolveFsprojOptionsWithinBudget(fsproj, remainingBudget))
 
                             match resolved with
-                            | Some(options, _) -> do! addProjectSources options
+                            | Some(options, _) ->
+                                do! addProjectSources options
+
+                                match args.path |> Option.filter (String.IsNullOrWhiteSpace >> not) with
+                                | Some path when not (expected.Contains(normalizePath path)) ->
+                                    failures.Add($"File is not present in the evaluated SourceFiles: {normalizePath path}")
+                                | _ -> ()
                             | None -> ()
                         | Some(CheckTargetDiscoveryResult.Project None) ->
                             failures.Add("Could not resolve a project for the fast check.")
+                        | Some(CheckTargetDiscoveryResult.Unresolved reason) -> failures.Add reason
                         | Some(CheckTargetDiscoveryResult.Busy reason) ->
                             failures.Add reason
                             addGenericBlockingReason "fcs_worker_busy" reason true
@@ -11873,26 +12064,19 @@ type internal FcsBridge
                                         discoveryBudget
                                         (fun hasActiveWaiters ->
                                             if not (hasActiveWaiters ()) then raise (TimeoutException())
-                                            let projects = SolutionParsing.listProjects target
-
-                                            CheckTargetDiscoveryResult.Projects(
-                                                if
-                                                    projects.Length = 0
-                                                    && target.EndsWith(
-                                                        ".fsproj",
-                                                        StringComparison.OrdinalIgnoreCase
-                                                    )
-                                                then
-                                                    [| target |]
-                                                else
-                                                    projects
-                                            )))
+                                            CheckTargetDiscoveryResult.Projects(discoverCheckProjects target)))
 
                         match discovered with
                         | Some(CheckTargetDiscoveryResult.Projects projects) when projects.Length = 0 ->
                             failures.Add($"Could not resolve any projects from '{target}'.")
                         | Some(CheckTargetDiscoveryResult.Projects projects) ->
-                            for fsproj in projects do
+                            for missing in projects |> Array.filter SolutionParsing.isMissing do
+                                failures.Add($"Declared project does not exist: {SolutionParsing.projectPath missing}")
+
+                            for fsproj in
+                                projects
+                                |> Array.filter SolutionParsing.isLoadable
+                                |> Array.map SolutionParsing.projectPath do
                                 if not deadlineExpired then
                                     try
                                         let! resolved =
@@ -12096,9 +12280,15 @@ type internal FcsBridge
                                         (Some remainingCheckBudget)
                                         (fun hasActiveWaiters ->
                                             if not (hasActiveWaiters ()) then raise (TimeoutException())
-                                            CheckTargetDiscoveryResult.Project(
-                                                findNearestFsproj path |> Option.map normalizePath
-                                            ))
+                                            match NearestProject.find path with
+                                            | NearestProject.Result.Owner project ->
+                                                CheckTargetDiscoveryResult.Project(Some(normalizePath project))
+                                            | NearestProject.Result.NotListed nearest ->
+                                                CheckTargetDiscoveryResult.Unresolved(
+                                                    NearestProject.notListedMessage path nearest
+                                                )
+                                            | NearestProject.Result.NoProject ->
+                                                CheckTargetDiscoveryResult.Project None)
 
                                 observeFault work
 
@@ -12116,6 +12306,7 @@ type internal FcsBridge
                                                  Some "timeout"
                                              else
                                                  None)
+                                    | CheckTargetDiscoveryResult.Unresolved reason
                                     | CheckTargetDiscoveryResult.Busy reason -> return None, Some reason
                                     | _ ->
                                         return
@@ -12167,7 +12358,9 @@ type internal FcsBridge
                                             (fun hasActiveWaiters ->
                                                 if not (hasActiveWaiters ()) then raise (TimeoutException())
                                                 CheckTargetDiscoveryResult.Scope(
-                                                    if (SolutionParsing.listProjects target).Length > 1 then
+                                                    // Count missing members too: checking only the
+                                                    // projects that exist would hide the rest.
+                                                    if (SolutionParsing.discoverProjects target).Length > 1 then
                                                         "workspace"
                                                     else
                                                         "project"
@@ -12228,6 +12421,17 @@ type internal FcsBridge
 
             let blockingFields failure =
                 [ ("blockingReason", blockingReasonFor failure) ]
+
+            let compilesAs (fullPath: string) (options: FSharpProjectOptions) (sourceFile: string) =
+                let comparison =
+                    if OperatingSystem.IsWindows() then
+                        StringComparison.OrdinalIgnoreCase
+                    else
+                        StringComparison.Ordinal
+
+                // Path.Combine keeps an already-rooted second argument as is.
+                let source = Path.Combine(Path.GetDirectoryName(options.ProjectFileName), sourceFile)
+                String.Equals(normalizePath source, fullPath, comparison)
 
             let awaitWithinOverallBudget (start: unit -> Task<'T>) : Task<'T option> =
                 task {
@@ -12487,23 +12691,9 @@ type internal FcsBridge
             | "snippet" ->
                 match args.snippet with
                 | Some snippetText when not (String.IsNullOrWhiteSpace snippetText) ->
-                    let snippetProject =
-                        match args.projectPath with
-                        | Some p when not (String.IsNullOrWhiteSpace p) ->
-                            let np = normalizePath p
-
-                            if np.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) then
-                                Some np
-                            else
-                                SolutionParsing.listProjects np |> Array.tryHead
-                        | _ -> args.path |> Option.bind findNearestFsproj |> Option.map normalizePath
-
-                    match snippetProject with
-                    | None ->
-                        return
-                            invalid
-                                "snippet check needs a project context: pass projectPath (.fsproj/.sln/.slnx) or path, or call set_project first."
-                    | Some fsproj ->
+                    match resolveSnippetProject args.projectPath args.path with
+                    | Error reason -> return invalid reason
+                    | Ok(fsproj, projectSelectionNote) ->
                         let! options, optionsSource = this.ResolveFsprojOptions(fsproj)
                         let ext = if mode = "fsi" then ".fsi" else ".fs"
 
@@ -12542,11 +12732,25 @@ type internal FcsBridge
                             //    wrapper, so a valid bare `let` snippet is clean, not errors;
                             //  - dedup — FS0222-style diagnostics arrive identically in both
                             //    the parse and the check halves of the append.
+                            //  - `# 1 "Lexer.fsl"` in generated code moves the diagnostics that
+                            //    follow it to that name; they are still about the snippet.
                             let snippetPath = normalizePath snippetFile
+                            let directiveFiles = SnippetLineDirectives.fileNames snippetText
+
+                            let reportedFile (d: FSharpDiagnostic) =
+                                let fileName = normalizePath d.FileName
+
+                                if fileName = snippetPath then
+                                    Some "snippet"
+                                else
+                                    // The directive may name a real project file. Then its own
+                                    // errors count too: better than a false "clean".
+                                    directiveFiles
+                                    |> Array.tryFind (fun name -> Path.GetFileName name = Path.GetFileName fileName)
 
                             let allDiags =
                                 Array.append parseResults.Diagnostics checkDiagnostics
-                                |> Array.filter (fun d -> normalizePath d.FileName = snippetPath)
+                                |> Array.filter (reportedFile >> Option.isSome)
                                 |> Array.filter (fun d -> d.ErrorNumber <> 222 && d.ErrorNumber <> 225)
                                 |> Array.distinctBy (fun d ->
                                     d.ErrorNumber, d.Severity, d.StartLine, d.StartColumn, d.EndLine, d.EndColumn, d.Message)
@@ -12570,10 +12774,10 @@ type internal FcsBridge
 
                             let nodes, _ = surfaceFcs enrichment allDiags
 
-                            // Every surviving diagnostic points at the temp file; surface the
-                            // logical name instead of leaking a /tmp path the caller never made.
-                            for node in nodes do
-                                node["file"] <- jstr "snippet"
+                            // Surface the logical name instead of leaking a /tmp path the
+                            // caller never made.
+                            for node, diagnostic in Array.zip nodes allDiags do
+                                node["file"] <- jstr (reportedFile diagnostic |> Option.defaultValue "snippet")
 
                             return
                                 build
@@ -12591,6 +12795,8 @@ type internal FcsBridge
                                     [ "mode", jstr mode
                                       "snippetPosition", jstr snippetPosition
                                       "projectFileName", jstr options.ProjectFileName
+                                      "projectSelectionNote",
+                                      (projectSelectionNote |> Option.map jstr |> Option.defaultValue null)
                                       "optionsSource", jstr optionsSource ]
                         finally
                             try
@@ -13110,12 +13316,7 @@ type internal FcsBridge
                                 (checkDiscoveryKey "project" target args.path)
                                 (Some remainingCheckBudget)
                                 (fun hasActiveWaiters ->
-                                    CheckTargetDiscoveryResult.Project(
-                                        resolveSingleCheckProject
-                                            target
-                                            args.path
-                                            hasActiveWaiters
-                                    )))
+                                    resolveSingleCheckProject target args.path hasActiveWaiters))
 
                     match boundedFsproj with
                     | None ->
@@ -13150,6 +13351,7 @@ type internal FcsBridge
                                 ([ ("projectsSwept", jint 0) ] @ blockingFields (CheckBusy reason))
                     | Some(CheckTargetDiscoveryResult.Project None) ->
                         return invalid $"check could not resolve a single .fsproj to check from: {target}"
+                    | Some(CheckTargetDiscoveryResult.Unresolved reason) -> return invalid reason
                     | Some(CheckTargetDiscoveryResult.Project(Some proj)) ->
                         // Restore-awareness (#138): an unrestored/unbuilt project still
                         // evaluates its .fsproj, so FCS emits HUNDREDS of spurious FS0039
@@ -13262,13 +13464,38 @@ type internal FcsBridge
                             | Ok(diags, projFileName, optionsSource, enrichment) ->
                                 let errorCount, warningCount = countDiagnosticsBySeverity diags
                                 let infoCount = countInfoDiagnostics diags
-                                let verdict = if errorCount > 0 then "errors" else "clean"
                                 let nodes, files = surfaceFcs enrichment diags
+
+                                // A caller who names a file wants a verdict that covers it.
+                                let! uncoveredPath =
+                                    match args.path |> Option.filter (String.IsNullOrWhiteSpace >> not) with
+                                    | None -> Task.FromResult None
+                                    | Some path ->
+                                        task {
+                                            let fullPath = normalizePath path
+                                            let! options, _ = this.ResolveFsprojOptionsWithinBudget(proj, None)
+
+                                            let isCompiled = options.SourceFiles |> Array.exists (compilesAs fullPath options)
+                                            return if isCompiled then None else Some fullPath
+                                        }
+
+                                let verdict, analyzed, reason, coverageFields =
+                                    match uncoveredPath with
+                                    | _ when errorCount > 0 -> "errors", true, None, []
+                                    | Some path ->
+                                        let reason =
+                                            $"'{path}' is not compiled by '{projFileName}', so this result does not cover it. The project itself has no errors. Pass projectPath for the project that compiles the file."
+
+                                        "unknown",
+                                        false,
+                                        Some reason,
+                                        [ ("blockingReason", genericBlockingReason "path_not_in_project" reason false) ]
+                                    | None -> "clean", true, None, []
 
                                 return
                                     build
                                         verdict
-                                        true
+                                        analyzed
                                         "fcs"
                                         (Some "fcs-reanalyze")
                                         errorCount
@@ -13277,10 +13504,11 @@ type internal FcsBridge
                                         diags.Length
                                         nodes
                                         files
-                                        None
-                                        [ "projectFileName", jstr projFileName
-                                          "optionsSource", jstr optionsSource
-                                          "projectsSwept", jint 1 ]
+                                        reason
+                                        ([ "projectFileName", jstr projFileName
+                                           "optionsSource", jstr optionsSource
+                                           "projectsSwept", jint 1 ]
+                                         @ coverageFields)
                     | Some _ ->
                         return invalid "check project discovery returned an unexpected result"
 
@@ -13302,17 +13530,7 @@ type internal FcsBridge
                                 (Some remainingCheckBudget)
                                 (fun hasActiveWaiters ->
                                     if not (hasActiveWaiters ()) then raise (TimeoutException())
-                                    let projects = SolutionParsing.listProjects target
-
-                                    CheckTargetDiscoveryResult.Projects(
-                                        if
-                                            projects.Length = 0
-                                            && target.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase)
-                                        then
-                                            [| target |]
-                                        else
-                                            projects
-                                    )))
+                                    CheckTargetDiscoveryResult.Projects(discoverCheckProjects target)))
 
                     let targetDiscoveryTimedOut = boundedProjects.IsNone
                     let targetDiscoveryBusy =
@@ -13320,10 +13538,12 @@ type internal FcsBridge
                         | Some(CheckTargetDiscoveryResult.Busy reason) -> Some reason
                         | _ -> None
 
-                    let projects =
+                    let missingProjects, projects =
                         match boundedProjects with
-                        | Some(CheckTargetDiscoveryResult.Projects projects) -> projects
-                        | _ -> [||]
+                        | Some(CheckTargetDiscoveryResult.Projects projects) ->
+                            let missing, loadable = projects |> Array.partition SolutionParsing.isMissing
+                            Array.map SolutionParsing.projectPath missing, Array.map SolutionParsing.projectPath loadable
+                        | _ -> [||], [||]
 
                     if targetDiscoveryTimedOut then
                         return
@@ -13357,7 +13577,7 @@ type internal FcsBridge
                                 [||]
                                 targetDiscoveryBusy
                                 ([ ("projectsSwept", jint 0) ] @ blockingFields (CheckBusy busyReason))
-                    elif projects.Length = 0 then
+                    elif projects.Length = 0 && missingProjects.Length = 0 then
                         return invalid $"check could not resolve any .fsproj to check from: {target}"
                     else
                         let allDiags = ResizeArray<FSharpDiagnostic>()
@@ -13379,6 +13599,19 @@ type internal FcsBridge
                                       "error", jstr "timeout"
                                       "reason", jstr overallTimeoutReason
                                       "blockingReason", blockingReasonFor CheckTimedOut
+                                      "analyzed", jbool false ]
+                                :> JsonNode
+                            )
+
+                        for missing in missingProjects do
+                            let message = $"Declared project does not exist: {missing}"
+
+                            perProject.Add(
+                                jobj
+                                    [ "project", jstr (Path.GetFileNameWithoutExtension missing)
+                                      "fsproj", jstr (normalizePath missing)
+                                      "error", jstr message
+                                      "blockingReason", genericBlockingReason "project_missing" message false
                                       "analyzed", jbool false ]
                                 :> JsonNode
                             )
@@ -13490,6 +13723,13 @@ type internal FcsBridge
                                     $"{timedOutCount} of {projects.Length} project(s) timed out or were skipped after the overall {timeoutMs}ms Check budget expired."
                             elif errorCount > 0 then
                                 "errors", true, None
+                            elif missingProjects.Length > 0 then
+                                let declared = projects.Length + missingProjects.Length
+
+                                "unknown",
+                                false,
+                                Some
+                                    $"{missingProjects.Length} of {declared} declared project(s) do not exist on disk, {unrestoredCount} unrestored, {failCount} failed — cannot confirm clean. See perProject."
                             elif unrestoredCount > 0 || failCount > 0 then
                                 "unknown",
                                 false,
@@ -13515,6 +13755,7 @@ type internal FcsBridge
                                 files
                                 reason
                                 [ "projectsSwept", jint projects.Length
+                                  "projectsMissing", jint missingProjects.Length
                                   "unrestoredCount", jint unrestoredCount
                                   "timedOutCount", jint timedOutCount
                                   "perProject", JsonArray(perProject.ToArray()) :> JsonNode ]

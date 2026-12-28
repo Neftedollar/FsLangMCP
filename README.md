@@ -90,6 +90,17 @@ Release-only FS3511 can still appear under optimized compilation. Before merge o
 
 ### Notable response fields
 
+`check` reports `clean` only for what it checked. With workspace scope, `projectsMissing`
+counts projects that the solution declares but that do not exist on disk; each has a
+`perProject` row, and the verdict is then `errors` or `unknown`. With project scope,
+`blockingReason.errorKind: "path_not_in_project"` means the checked project does not
+compile the requested `path`. For a snippet checked against a solution without a `path`,
+`projectSelectionNote` says which project was used.
+
+When only a file is given, the server uses the nearest project that lists that file, or
+that may include it through a glob or import. It does not evaluate a project that does
+not list the file.
+
 Trusted `check` diagnostics can include `resolvedType` and `resolvedConstructorRange`
 when a type mismatch points exactly to a constructor call or one of its arguments.
 `resolvedType` is the compiler-resolved fully qualified type definition name (including
