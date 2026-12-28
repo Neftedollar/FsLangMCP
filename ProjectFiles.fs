@@ -801,6 +801,32 @@ module internal SolutionParsing =
     let listProjects (workspacePath: string) : string array =
         discoverProjects workspacePath |> loadableProjectPaths
 
+    /// Why a target yields no project to load, for argument errors. An unreadable .slnx
+    /// otherwise looks like a solution without F# projects.
+    let noProjectsReason (workspacePath: string) : string =
+        let unreadableSlnx () =
+            if String.Equals(Path.GetExtension workspacePath, ".slnx", StringComparison.OrdinalIgnoreCase) then
+                try
+                    XDocument.Load workspacePath |> ignore
+                    None
+                with ex ->
+                    Some $"cannot be read: {ex.Message}"
+            else
+                None
+
+        let reason =
+            if not (File.Exists workspacePath || Directory.Exists workspacePath) then
+                "does not exist"
+            else
+                match unreadableSlnx (), discoverProjects workspacePath with
+                | Some reason, _ -> reason
+                | None, [||] -> "contains no F# projects"
+                | None, declared ->
+                    let paths = declared |> Array.map projectPath |> String.concat ", "
+                    $"lists only projects that do not exist on disk: {paths}"
+
+        $"{workspacePath} {reason}"
+
 // ─── NearestProject ───────────────────────────────────────────────────────────
 // Which project may supply compiler options for a source file named without one.
 //

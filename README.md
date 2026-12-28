@@ -102,6 +102,19 @@ test project has compile errors; `coverage.projectsMissing` and
 `coverage.projectsWithErrors` count them. `find` with file scope reports
 `path_not_in_project` when the project does not compile that file.
 
+These tools answer `status: "partial"` when they could not cover everything:
+
+| Tool | `partial` means |
+|------|-----------------|
+| `fcs_review_scan` | a file did not parse (`parseErrors`), or a file or project is missing or unreadable (`unresolvedFiles`) |
+| `fcs_check_compile_order` | some projects could not be checked (`projectsFailed`); `error` when none could |
+| `fcs_public_api` | the project has compile errors (`errorCount`) or missing sources (`missingFiles`), so declarations may be absent |
+| `fcs_project_outline` | see `coverage`; without a filter, `nextCursor` still continues after a file that failed |
+
+`fcs_signature_status` rows have `fullName`, and declarations are matched by kind and full
+name. Members of a type are not compared. In `project_health`, `lastBuildSucceeded` is
+`null` when a source or the project file is newer than the built assembly.
+
 When only a file is given, the server uses the nearest project that lists that file, or
 that may include it through a glob or import. It does not evaluate a project that does
 not list the file.
